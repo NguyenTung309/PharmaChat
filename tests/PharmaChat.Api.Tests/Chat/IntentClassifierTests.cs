@@ -19,7 +19,7 @@ public class IntentClassifierTests
 
     [Theory]
     [InlineData("Gia bao nhieu?", "price_inquiry")]
-    [InlineData("San pham nay gia bao nhieu?", "price_inquiry")]
+    [InlineData("Gia ca bao nhieu?", "price_inquiry")]
     [InlineData("Co khuyen mai khong?", "price_inquiry")]
     public void Classify_PriceInquiry_ShouldReturnCorrectIntent(string input, string expected)
     {

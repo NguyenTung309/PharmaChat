@@ -31,27 +31,27 @@ public class ChatAgentTests
     {
         var tenantId = Guid.NewGuid();
         _rag.RetrieveAsync(Arg.Any<RagRequest>(), Arg.Any<CancellationToken>())
-            .Returns(new List<RagChunk> { new(""v1"", ""KB-01"", ""Boganic Premium la san pham bo gan"", 0.9f) });
+            .Returns(new List<RagChunk> { new("v1", "KB-01", "Boganic Premium la san pham bo gan", 0.9f) });
         _claude.CompleteAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<ChatTurn>>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(new LlmReply(""Boganic Premium ho tro men gan"", 100, 50, 0.001m, ""claude-sonnet-4-6""));
+            .Returns(new LlmReply("Boganic Premium ho tro men gan", 100, 50, 0.001m, "claude-sonnet-4-6"));
 
-        var request = new ChatAgentRequest(tenantId, null, null, ""Boganic Premium co tac dung gi?"", Array.Empty<ChatTurn>());
+        var request = new ChatAgentRequest(tenantId, null, null, "Boganic Premium co tac dung gi?", Array.Empty<ChatTurn>());
         var result = await _agent.ReplyAsync(request);
 
         result.Blocked.Should().BeFalse();
-        result.Intent.Should().Be(""product_inquiry"");
-        result.Text.Should().Contain(""Boganic Premium"");
+        result.Intent.Should().Be("product_inquiry");
+        result.Text.Should().Contain("Boganic Premium");
     }
 
     [Fact]
     public async Task ReplyAsync_Toxicity_ShouldBlock()
     {
         var tenantId = Guid.NewGuid();
-        var request = new ChatAgentRequest(tenantId, null, null, ""Chet that roi"", Array.Empty<ChatTurn>());
+        var request = new ChatAgentRequest(tenantId, null, null, "Chet that roi", Array.Empty<ChatTurn>());
         var result = await _agent.ReplyAsync(request);
 
         result.Blocked.Should().BeTrue();
-        result.BlockReason.Should().Contain(""toxicity"");
+        result.BlockReason.Should().Contain("toxicity");
     }
 
     [Fact]
@@ -60,11 +60,11 @@ public class ChatAgentTests
         var tenantId = Guid.NewGuid();
         _cost.RecordCost(tenantId, 200m);
 
-        var request = new ChatAgentRequest(tenantId, null, null, ""Xin chao"", Array.Empty<ChatTurn>());
+        var request = new ChatAgentRequest(tenantId, null, null, "Xin chao", Array.Empty<ChatTurn>());
         var result = await _agent.ReplyAsync(request);
 
         result.Blocked.Should().BeTrue();
-        result.BlockReason.Should().Contain(""cost_cap"");
+        result.BlockReason.Should().Contain("cost_cap");
     }
 
     [Fact]
@@ -72,13 +72,13 @@ public class ChatAgentTests
     {
         var tenantId = Guid.NewGuid();
         _rag.RetrieveAsync(Arg.Any<RagRequest>(), Arg.Any<CancellationToken>())
-            .Returns(new List<RagChunk> { new(""v1"", ""KB-01"", ""Boganic Premium"", 0.9f) });
+            .Returns(new List<RagChunk> { new("v1", "KB-01", "Boganic Premium", 0.9f) });
         _claude.CompleteAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<ChatTurn>>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(new LlmReply(""San pham nay tot"", 100, 50, 0.001m, ""claude-sonnet-4-6""));
+            .Returns(new LlmReply("San pham nay tot", 100, 50, 0.001m, "claude-sonnet-4-6"));
 
-        var request = new ChatAgentRequest(tenantId, null, null, ""Boganic Premium co tac dung gi?"", Array.Empty<ChatTurn>());
+        var request = new ChatAgentRequest(tenantId, null, null, "Boganic Premium co tac dung gi?", Array.Empty<ChatTurn>());
         var result = await _agent.ReplyAsync(request);
 
-        result.Text.Should().Contain(""Tham khao y kien bac si"");
+        result.Text.Should().Contain("Tham khao y kien bac si");
     }
 }
