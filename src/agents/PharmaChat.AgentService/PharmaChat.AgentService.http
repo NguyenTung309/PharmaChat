@@ -1,0 +1,6 @@
+@PharmaChat.AgentService_HostAddress = http://localhost:5076
+
+GET {{PharmaChat.AgentService_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
