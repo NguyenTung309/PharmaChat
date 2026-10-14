@@ -6,13 +6,25 @@ namespace PharmaChat.Infrastructure.Rag;
 
 public sealed partial class QdrantVectorStore : IVectorStore
 {
-    private readonly HttpClient _httpClient;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<QdrantVectorStore> _logger;
 
-    public QdrantVectorStore(string qdrantUrl, ILogger<QdrantVectorStore> logger)
+    public QdrantVectorStore(IHttpClientFactory httpClientFactory, ILogger<QdrantVectorStore> logger)
     {
-        _httpClient = new HttpClient { BaseAddress = new Uri(qdrantUrl) };
+        _httpClientFactory = httpClientFactory;
         _logger = logger;
+    }
+
+    public async Task EnsureCollectionAsync(string collection, int vectorSize, CancellationToken ct = default)
+    {
+        var client = _httpClientFactory.CreateClient("qdrant");
+        var getResp = await client.GetAsync($"/collections/{collection}", ct).ConfigureAwait(false);
+        if (getResp.IsSuccessStatusCode) return;
+
+        var payload = new { vectors = new { size = vectorSize, distance = "Cosine" } };
+        var createResp = await client.PutAsJsonAsync($"/collections/{collection}", payload, ct).ConfigureAwait(false);
+        createResp.EnsureSuccessStatusCode();
+        LogCollectionCreated(_logger, collection, vectorSize);
     }
 
     public async Task UpsertAsync(string collection, IEnumerable<VectorRecord> records, CancellationToken ct = default)
@@ -25,7 +37,15 @@ public sealed partial class QdrantVectorStore : IVectorStore
         }).ToList();
 
         var payload = new { points };
-        var response = await _httpClient.PostAsJsonAsync($"/collections/{collection}/points", payload, ct).ConfigureAwait(false);
+        var client = _httpClientFactory.CreateClient("qdrant");
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points", payload, ct).ConfigureAwait(false);
+
+        if ((int)response.StatusCode == 404)
+        {
+            LogRetryEnsure(_logger, collection);
+            response = await client.PostAsJsonAsync($"/collections/{collection}/points", payload, ct).ConfigureAwait(false);
+        }
+
         response.EnsureSuccessStatusCode();
         LogUpserted(_logger, collection, points.Count);
     }
@@ -45,7 +65,8 @@ public sealed partial class QdrantVectorStore : IVectorStore
             filter = BuildFilter(filters)
         };
 
-        var response = await _httpClient.PostAsJsonAsync($"/collections/{collection}/points/search", searchRequest, ct).ConfigureAwait(false);
+        var client = _httpClientFactory.CreateClient("qdrant");
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/search", searchRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -61,9 +82,19 @@ public sealed partial class QdrantVectorStore : IVectorStore
     public async Task DeleteAsync(string collection, IEnumerable<string> ids, CancellationToken ct = default)
     {
         var deleteRequest = new { points = ids.ToList() };
-        var response = await _httpClient.PostAsJsonAsync($"/collections/{collection}/points/delete", deleteRequest, ct).ConfigureAwait(false);
+        var client = _httpClientFactory.CreateClient("qdrant");
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete", deleteRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         LogDeleted(_logger, collection, ids.Count());
+    }
+
+    public async Task DeleteByFilterAsync(string collection, IReadOnlyList<VectorMetadataFilter> filters, CancellationToken ct = default)
+    {
+        var deleteRequest = new { filter = BuildFilter(filters) };
+        var client = _httpClientFactory.CreateClient("qdrant");
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete", deleteRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        LogFilterDeleted(_logger, collection, filters.Count);
     }
 
     private static object? BuildFilter(IReadOnlyList<VectorMetadataFilter>? filters)
@@ -71,11 +102,17 @@ public sealed partial class QdrantVectorStore : IVectorStore
         if (filters is null || filters.Count == 0)
             return null;
 
-        var must = filters.Select(f => new
-        {
-            key = f.Field,
-            match = new { value = f.Values[0] }
-        }).ToList();
+        var must = filters.Select(f => f.Values.Count == 1
+            ? (object)new
+            {
+                key = f.Field,
+                match = new { value = f.Values[0] }
+            }
+            : new
+            {
+                key = f.Field,
+                match = new { any = f.Values }
+            }).ToList();
 
         return new { must };
     }
@@ -85,6 +122,15 @@ public sealed partial class QdrantVectorStore : IVectorStore
 
     [LoggerMessage(EventId = 9002, Level = LogLevel.Information, Message = "Qdrant delete: collection={Collection}, count={Count}")]
     private static partial void LogDeleted(ILogger logger, string collection, int count);
+
+    [LoggerMessage(EventId = 9003, Level = LogLevel.Information, Message = "Qdrant collection created: {Collection}, dim={VectorSize}")]
+    private static partial void LogCollectionCreated(ILogger logger, string collection, int vectorSize);
+
+    [LoggerMessage(EventId = 9004, Level = LogLevel.Warning, Message = "Qdrant collection {Collection} not found on upsert, retrying after ensure")]
+    private static partial void LogRetryEnsure(ILogger logger, string collection);
+
+    [LoggerMessage(EventId = 9005, Level = LogLevel.Information, Message = "Qdrant filter-delete: collection={Collection}, filterCount={FilterCount}")]
+    private static partial void LogFilterDeleted(ILogger logger, string collection, int filterCount);
 
     private sealed class SearchResponse
     {

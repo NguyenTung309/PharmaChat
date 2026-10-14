@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using PharmaChat.Domain.Agents;
 using PharmaChat.Domain.Auth;
@@ -16,6 +17,11 @@ public sealed class AppDbContext : DbContext
 {
     private readonly Guid _tenantId;
 
+    /// <summary>
+    /// Exposed for TenantModelCacheKeyFactory so each tenant gets its own cached model.
+    /// </summary>
+    internal Guid ModelTenantId => _tenantId;
+
     public AppDbContext(DbContextOptions<AppDbContext> options, ITenantAccessor tenantAccessor)
         : base(options)
     {
@@ -27,6 +33,7 @@ public sealed class AppDbContext : DbContext
     public DbSet<User> Users => Set<User>();
     public DbSet<Role> Roles => Set<Role>();
     public DbSet<Permission> Permissions => Set<Permission>();
+    public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<UserRole> UserRoles => Set<UserRole>();
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
 
@@ -42,6 +49,7 @@ public sealed class AppDbContext : DbContext
     public DbSet<KbModule> KbModules => Set<KbModule>();
     public DbSet<KbVersion> KbVersions => Set<KbVersion>();
     public DbSet<KbTestCase> KbTestCases => Set<KbTestCase>();
+    public DbSet<KbSuggestion> KbSuggestions => Set<KbSuggestion>();
 
     // Compliance
     public DbSet<ComplianceLog> ComplianceLogs => Set<ComplianceLog>();
@@ -68,7 +76,7 @@ public sealed class AppDbContext : DbContext
         foreach (var entity in modelBuilder.Model.GetEntityTypes())
         {
             entity.SetTableName(entity.GetTableName()?.ToSnakeCase());
-            
+
             foreach (var property in entity.GetProperties())
             {
                 property.SetColumnName(property.GetColumnName()?.ToSnakeCase());
@@ -115,7 +123,43 @@ public sealed class AppDbContext : DbContext
             entity.Ignore(e => e.IsDeleted);
         });
 
-        // Configure UserRole (composite key)
+            // Configure KbSuggestion
+    modelBuilder.Entity<KbSuggestion>(entity =>
+    {
+        entity.HasKey(e => e.Id);
+        entity.Property(e => e.ModuleCode).HasMaxLength(64);
+        entity.Property(e => e.Status).HasMaxLength(16);
+        entity.Ignore(e => e.IsDeleted);
+    });
+
+    // Decimal precision — avoid EF Core truncation warnings
+    modelBuilder.Entity<AgentTrace>(entity =>
+    {
+        entity.Property(e => e.CostUsd).HasPrecision(18, 6);
+    });
+    modelBuilder.Entity<ContactMemory>(entity =>
+    {
+        entity.Property(e => e.Confidence).HasPrecision(5, 4);
+    });
+    modelBuilder.Entity<KbVersion>(entity =>
+    {
+        entity.Property(e => e.AccuracyScore).HasPrecision(5, 4);
+    });
+    modelBuilder.Entity<LlmConfig>(entity =>
+    {
+        entity.Property(e => e.Temperature).HasPrecision(5, 2);
+    });
+
+    // Configure RefreshToken
+    modelBuilder.Entity<RefreshToken>(entity =>
+    {
+        entity.HasKey(e => e.Id);
+        entity.Property(e => e.TokenHash).HasMaxLength(256);
+        entity.HasIndex(e => new { e.UserId, e.TokenHash }).IsUnique();
+        entity.Ignore(e => e.IsDeleted);
+    });
+
+    // Configure UserRole (composite key)
         modelBuilder.Entity<UserRole>(entity =>
         {
             entity.HasKey(e => new { e.UserId, e.RoleId });
@@ -132,10 +176,16 @@ public sealed class AppDbContext : DbContext
         {
             entity.HasKey(e => e.Id);
             entity.Property(e => e.DisplayName).HasMaxLength(256);
+            entity.Property(e => e.ExternalId).HasMaxLength(256);
             entity.Property(e => e.Phone).HasMaxLength(32);
             entity.Property(e => e.Email).HasMaxLength(256);
             entity.Property(e => e.Locale).HasMaxLength(16);
             entity.Ignore(e => e.IsDeleted);
+            // Unique per tenant: only enforced when ExternalId is not null.
+            // PSID is globally unique per page, so (TenantId, ExternalId) is safe
+            // without a platform qualifier.
+            entity.HasIndex(e => new { e.TenantId, e.ExternalId }).IsUnique()
+                .HasFilter("[external_id] IS NOT NULL");
         });
 
         // Configure Conversation
@@ -185,13 +235,37 @@ public sealed class AppDbContext : DbContext
             entity.Property(e => e.ModelId).HasMaxLength(128);
             entity.Ignore(e => e.IsDeleted);
         });
+
+        // Tenant isolation — global query filter on every ITenantOwned entity.
+        // TenantModelCacheKeyFactory keys the model cache by tenant, so _tenantId
+        // below is evaluated against the current tenant's own model, never another's.
+        foreach (var entityType in modelBuilder.Model.GetEntityTypes())
+        {
+            if (entityType.BaseType is not null || !typeof(ITenantOwned).IsAssignableFrom(entityType.ClrType))
+                continue;
+
+            var parameter = Expression.Parameter(entityType.ClrType, "e");
+            var body = Expression.Equal(
+                Expression.Property(parameter, nameof(ITenantOwned.TenantId)),
+                Expression.Field(Expression.Constant(this), nameof(_tenantId)));
+            entityType.SetQueryFilter(Expression.Lambda(body, parameter));
+        }
     }
 }
 
 public static class StringExtensions
 {
+    // 0001_init.sql names the table meta_oauth_states. The naive rule would emit
+    // meta_o_auth_states: in "OAuthStates" the capitals "OA" followed by a lower-
+    // case "u" are indistinguishable from a word boundary.
+    private static readonly (string From, string To)[] Prenarrowings = { ("OAuth", "Oauth") };
+
     public static string ToSnakeCase(this string str)
     {
+        if (string.IsNullOrEmpty(str)) return str;
+        foreach (var (from, to) in Prenarrowings)
+            str = str.Replace(from, to);
+
         return string.Concat(
             str.Select((x, i) =>
                 i > 0 && char.IsUpper(x) ? "_" + x.ToString().ToLower() : x.ToString().ToLower()));

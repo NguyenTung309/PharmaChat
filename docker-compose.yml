@@ -1,0 +1,109 @@
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      MSSQL_SA_PASSWORD: "${SA_PASSWORD:?SA_PASSWORD is required — copy .env.example to .env and set SA_PASSWORD}"
+      ACCEPT_EULA: "Y"
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test: /opt/mssql-tools18/bin/sqlcmd -S localhost -U SA -P "$${MSSQL_SA_PASSWORD}" -C -Q "SELECT 1"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  pharmachat-api:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.api
+    ports:
+      - "5000:5000"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Development"
+      ConnectionStrings__SqlServer: "Server=sqlserver;Database=TEEFUCKINGZEE;User Id=sa;Password=${SA_PASSWORD:?};TrustServerCertificate=True;Encrypt=False"
+      ConnectionStrings__Redis: "redis:6379"
+      Qdrant__Url: "http://qdrant:6333"
+      OpenAI__ApiKey: "${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}"
+      OpenAI__BaseUrl: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      OpenAI__Model: "${OPENAI_MODEL:-gpt-5.5}"
+      Embedding__ApiKey: "${EMBEDDING_API_KEY:-${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}}"
+      Embedding__BaseUrl: "${EMBEDDING_BASE_URL:-${OPENAI_BASE_URL:-}}"
+      Embedding__Model: "${EMBEDDING_MODEL:-text-embedding-3-large}"
+      AgentService__Url: "http://pharmachat-agent:5001"
+      AgentService__ApiKey: "${AGENT_API_KEY:-}"
+      RabbitMQ__Host: "rabbitmq"
+      RabbitMQ__User: guest
+      RabbitMQ__Pass: guest
+      Meta__AppId: "${META_APP_ID:-}"
+      Meta__AppSecret: "${META_APP_SECRET:-}"
+      Meta__WebhookVerifyToken: "${META_WEBHOOK_VERIFY_TOKEN:-}"
+      Meta__EncryptionKey: "${META_ENCRYPTION_KEY:-}"
+      Jwt__SigningKey: "${JWT_SIGNING_KEY:?JWT_SIGNING_KEY is required — set it in .env}"
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  pharmachat-agent:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.agent
+    environment:
+      Kestrel__Endpoints__Grpc__Url: "http://0.0.0.0:5001"
+      Kestrel__Endpoints__Grpc__Protocols: "Http2"
+      ConnectionStrings__SqlServer: "Server=sqlserver,1433;Database=TEEFUCKINGZEE;User Id=sa;Password=${SA_PASSWORD:?SA_PASSWORD is required};TrustServerCertificate=True"
+      ConnectionStrings__Redis: "redis:6379"
+      Qdrant__Url: "http://qdrant:6333"
+      Llm__ApiKey: "${LLM_API_KEY:?LLM_API_KEY is required}"
+      Llm__BaseUrl: "${LLM_BASE_URL:-https://api.vilao.ai/v1}"
+      Llm__Model: "${LLM_MODEL:-occ/claude-fable-5-1}"
+      Agent__ApiKey: "${AGENT_API_KEY:-}"
+      Embedding__ApiKey: "${EMBEDDING_API_KEY:-${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}}"
+      Embedding__BaseUrl: "${EMBEDDING_BASE_URL:-${OPENAI_BASE_URL:-}}"
+      Embedding__Model: "${EMBEDDING_MODEL:-text-embedding-3-large}"
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.frontend
+    ports:
+      - "3001:80"
+    depends_on:
+      - pharmachat-api
+
+volumes:
+  sqlserver-data:
+  qdrant-data:

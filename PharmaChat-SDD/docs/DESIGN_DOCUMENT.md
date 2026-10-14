@@ -1,7 +1,7 @@
 # Design Document — PharmaChat
 
-> Phien ban: 0.1
-> Ngay tao: 2026-09-09
+> Phien ban: 0.2
+> Ngay tao: 2026-09-11
 > Trang thai: APPROVED (sau brainstorming 25 cau)
 
 ---
@@ -80,7 +80,9 @@ PharmaChat/
 
 ## 3. Database Schema (SQL Server 2022)
 
-### 3.1 Tables (12 tables)
+Source of truth for DDL: `deploy/migrations/0001_init.sql` (and incremental migrations). Applied at startup by `DatabaseMigrationRunner` (SQL script idempotent runner with `__applied_migrations` tracking) — never via `EnsureCreated`.
+
+### 3.1 Tables (22 tables)
 
 `
 tenants                    # Multi-tenant config
@@ -294,6 +296,62 @@ QUY TAC:
 1. AI generates reply text
 2. Compliance check (disclaimer, block Rx)
 3. Rate limit check (Meta API limits)
+5. Retry on 429/5xx (exponential backoff)
+6. Log sent_at timestamp
+`
+
+### 5.4 Outbound Message Queue (TASK-14)
+
+**Architecture:** RabbitMQ + MassTransit → OutboundConsumer → Graph API
+
+`
+Webhook handler (fire-and-forget)
+    ↓
+OutboundPublisher.SendAsync() → IPublishEndpoint.Publish()
+    ↓
+RabbitMQ (durable queue, multi-instance safe)
+    ↓
+OutboundConsumer (MassTransit IConsumer<OutboundMessage>)
+    ↓ consume
+MetaService.SendMessageAsync() → Graph API POST /me/messages
+    ↓
+MassTransit retry: 3 attempts, exponential backoff (1s, 2s, 4s) — handles 429/5xx
+    ↓
+SignalR broadcast: NotificationEvent (neu fail sau retries)
+`
+
+**OutboundMessage record:**
+- ConversationId (Guid)
+- TenantId (Guid)
+- PageId (string) — Meta page external ID
+- RecipientPsid (string) — customer PSID
+- Text (string)
+- PageAccessToken (string) — encrypted
+
+**Why RabbitMQ + MassTransit:**
+- Persistent queue survives API restarts (no lost messages)
+- Horizontal scaling: multiple API instances share the same queue
+- Built-in retry with configurable policies (no manual republish needed)
+- Dead-letter queue for messages that exhaust retries
+- Observability: RabbitMQ Management UI at port 15672
+- MassTransit abstracts transport: InMemory in test, RabbitMQ in prod
+
+**Error handling:**
+- 429 (rate limit): MassTransit exponential retry (configured via `UseMessageRetry`)
+- 5xx (server error): same retry policy
+- 400/401/403 (client error): consumer catches and notifies via SignalR
+- Max retries: 3 (configured in MassTransit `UseMessageRetry`)
+- Failed messages: MassTransit moves to error queue after retries exhausted
+
+**SignalR NotificationEvent:**
+- Event: "NotificationEvent"
+- Payload: { type: "send_error", conversationId, message, severity: "error" }
+- Fired when: send fails after all retries exhausted
+
+`
+1. AI generates reply text
+2. Compliance check (disclaimer, block Rx)
+3. Rate limit check (Meta API limits)
 4. Send via Graph API POST /me/messages
 5. Retry on 429/5xx (exponential backoff)
 6. Log sent_at timestamp
@@ -303,24 +361,62 @@ QUY TAC:
 
 ## 6. Self-learning System
 
-### 6.1 Pattern Detection
+### 6.1 Pattern Detection (LLM-based)
+
+**Approach:** Dung LLM (Claude/GPT) de phan tich chat logs, phat hien cau hoi pho bien va goi y FAQ.
 
 `
-Every 24h (background job):
-1. Query chat logs from last 24h
-2. Cluster questions by intent
-3. Find questions asked > 3 times but not in KB
-4. Generate draft FAQ entry
-5. Store in kb_suggestions table
-6. Admin toggle: auto-approve or manual review
+Every 12h (background job, 2 lan/ngay):
+1. Query chat logs from last 12h (direction=in, senderType=contact)
+2. Gui den LLM voi prompt: "Phan tich cac cau hoi KH gui. Nhom theo noi dung. Dem tan suat. Goi y FAQ cho cau hoi xuat hien >= 3 lan nhung chua co trong KB."
+3. LLM tra ve JSON: [{ question, suggestedAnswer, frequency, moduleCode }]
+4. Filter: chi giu suggestion frequency >= 3
+5. Check duplicate voi KB hien tai (trung question -> skip)
+6. Luu vao kb_suggestions table
+7. Admin toggle: auto-approve hoac manual review
 `
 
-### 6.2 Admin Toggle
+**LLM Prompt template:**
+`
+Ban la chuyen gia duoc pham. Phan tich cac tin nhan tu khach hang duoi day.
+Nhom cac cau hoi co noi dung tuong tu. Dem tan suat.
+Chi goi y them vao KB neu cau hoi xuat hien it nhat 3 lan.
+
+Danh sach tin nhan:
+{messages}
+
+Tra ve JSON array:
+[
+  {
+    "question": "Cau hoi mau",
+    "suggestedAnswer": "Cau tra loi goi y",
+    "frequency": so_lan_xuat_hien,
+    "moduleCode": "faq" | "san-pham" | "chinh-sach"
+  }
+]
+`
+
+**Why LLM-based:**
+- Hieu nghia context, khong chi keyword matching
+- Phan biet "gia bao nhieu" va "co khuyen mai khong" la 2 cau hoi khac nhau
+- Goi y cau tra loi chinh xac, khong can admin viet tay
+- Chi tốn ~.01-0.05/lan phan tich (12h chat logs ≈ 100-500 messages)
+
+### 6.3 Admin Toggle
 
 | Mode | Behavior |
 |---|---|
-| **Tu dong duyet** | AI tu them vao KB, KHONG can admin approve |
-| **Admin duyet** | AI de nghi, hien trong admin UI, admin click "Approve" |
+| **Tu dong duyet** | LLM tu them vao KB, KHONG can admin approve |
+| **Admin duyet** | LLM de nghi, hien trong admin UI, admin click "Approve" |
+
+### 6.4 Schedule
+
+| Config | Gia tri |
+|---|---|
+| Interval | 12h (2 lan/ngay) |
+| First run | 12:00 AM, 12:00 PM |
+| On-demand | Admin click "Phan tich ngay" |
+| Timeout | 5 minutes per analysis |
 
 ---
 
@@ -451,3 +547,166 @@ AI tra loi → Goi Graph API /me/messages → Meta gui KH (~1-3s)
 - ReceiveMessage — Nhan tin nhan moi (tu KH hoac AI)
 - TypingIndicator — AI dang viet
 - NewConversation — Co conversation moi
+
+
+
+---
+
+## 11. Performance Architecture
+
+### 11.1 Latency Budget (per chat request)
+
+`
+Target: < 5s total (NFR-01)
+Breakdown:
+  Quick checks (toxicity + intent + cost):  < 1ms
+  Embedding (cached):                       0ms hit / 200-400ms miss
+  Qdrant search:                            20-50ms
+  Contact memory (Redis cached):            5ms hit / 100ms miss
+  LLM call (Claude API):                    2000-4000ms  ← BOTTLENECK CHINH
+  Compliance check:                         < 5ms
+  -----------------------------------------------
+  Best case (all cached):                   ~2100ms
+  Typical case:                             ~2500-3500ms
+  Worst case (no cache, slow LLM):          ~4500ms
+`
+
+### 11.2 Caching Layers
+
+`
+Request → EmbeddingCache (IMemoryCache, in-process)
+              ↓ miss
+         OpenAI Embedding API
+              ↓
+         Qdrant search
+              ↓
+Request → ContactMemoryCache (Redis, cross-process)
+              ↓ miss
+         Qdrant vector search
+              ↓
+Request → ConfigCache (Redis, cross-process)
+              ↓ miss
+         SQL Server (llm_configs, embedding_configs)
+`
+
+**Why IMemoryCache cho embedding, Redis cho contact memory:**
+- Embedding cache: 5-min TTL, 2048 entries max, ~200KB memory. In-process = 0 network latency.
+- Contact memory: shared across requests, needs cross-process invalidation when KB deploy = Redis.
+- Config cache: rarely changes, cross-process consistency = Redis.
+
+### 11.3 Parallel Pipeline
+
+`
+ChatAgent.ReplyAsync:
+
+Phase 1 (sequential, < 1ms):
+  Cost check → Toxicity check → Intent classification
+
+Phase 2 (parallel, 200-400ms):
+  ┌─ RAG retrieval (embed + Qdrant search) ─┐
+  │                                          ├── Task.WhenAll
+  └─ Contact memory load (Redis/Qdrant) ─────┘
+
+Phase 3 (sequential, 2-4s):
+  LLM call (Claude API)
+
+Phase 4 (sequential, < 5ms):
+  Compliance check + disclaimer injection
+`
+
+### 11.4 Qdrant HttpClient (Docker-safe)
+
+`
+Pharmachat.Api ──→ IHttpClientFactory("qdrant") ──→ Qdrant container (port 6333)
+                                                      ↑
+Pharmachat.AgentService ──→ IHttpClientFactory("qdrant") ──┘
+
+Polly retry: 3 attempts, exponential backoff (200ms, 400ms, 800ms)
+Docker DNS: service name "qdrant" resolve trong docker-compose network
+Socket pooling: IHttpClientFactory tu manage lifecycle, tranh socket exhaustion
+`
+
+### 11.5 Compliance Matching (regex, khong Contains)
+
+`
+User input flow:
+  1. Whitelist check: "khong tac dung phu" → PASS (khong block)
+  2. Blacklist regex: \bchua\s+khoi\b → BLOCK (CURE_CLAIM_BLOCKED)
+  3. Severity regex: \bkho tho nghiem trong\b → ESCALATE
+
+AI response flow:
+  1. Check disclaimer present: "Tham khao y kien bac si" → skip injection
+  2. Product intent detected → append disclaimer
+  3. Cure claim regex → block + regenerate
+
+Performance: regex compiled once (RegexOptions.Compiled), < 5ms per check
+Accuracy: whitelist overrides prevent false positives
+`
+
+### 11.6 Redis Key Schema
+
+| Pattern | Key | Value | TTL | Usage |
+|---|---|---|---|---|
+| Contact memory | pharmachat_cm:{tenant}:{contact} | JSON string array | 5 min | ChatAgent memory load |
+| Active LLM config | pharmachat_cfg:{tenant}:llm | JSON LlmConfig | 10 min | ChatAgent LLM setup |
+| Active Embed config | pharmachat_cfg:{tenant}:embed | JSON EmbeddingConfig | 10 min | RAG embedding |
+| Conversation meta | pharmachat_conv:{id} | JSON ConversationResponse | 30s | Conversation list |
+| SignalR backplane | (managed by SignalR) | — | — | Multi-instance real-time |
+
+---
+
+## 12. JWT Storage Trade-off (Task 7c)
+
+### Trạng thái hiện tại
+
+Frontend (`src/pharmachat-web`) lưu **cả access token lẫn refresh token trong `localStorage`**:
+
+- `authStore.ts` / `apiClient.ts`: `localStorage.setItem('pharmachat_token', ...)` + `pharmachat_refresh_token`
+- `signalRClient.ts`: `accessTokenFactory: () => localStorage.getItem('pharmachat_token')`
+- Access token (15 phút) gửi qua header `Authorization: Bearer`; refresh qua POST body `/api/auth/refresh`
+
+### So sánh hai lựa chọn
+
+| | **localStorage (hiện tại)** | **httpOnly cookie** |
+|---|---|---|
+| XSS đọc được token? | **Có** — script injected ăn cắp được cả 2 token | Không — JS không đọc được cookie |
+| CSRF | Không (token không tự gửi theo request) | **Có rủi ro** — cookie tự gửi mọi request; cần `SameSite` + CSRF token |
+| SignalR `accessTokenFactory` | Hoạt động trực tiếp | Không đọc được → phải chuyển sang cookie auth cho hub hoặc nhận token qua query string (lộ URL) |
+| Refresh flow | Đọc localStorage, gửi trong body | Browser tự gửi cookie; phải sửa endpoint đọc cookie thay vì body |
+| Đơn giản | Đơn giản, ít cấu hình hơn | Phức tạp hơn (CORS `credentials`, `SameSite`, CSRF protection) |
+| Lộ log/proxy | Không (không nằm trong URL) | Không (không nằm trong URL) |
+
+### Quyết định & lý do giữ localStorage (tạm thời)
+
+Giữ localStorage vì 3 lý do, **có điều kiện**:
+
+1. **Access token TTL ngắn (15 phút)** — XSS chỉ window 15 phút trước khi token hết hạn; revocation qua refresh-token rotation (`RevokeRefreshTokenAsync`) limit thiệt hại.
+2. **Deployment cùng origin** — frontend và API cùng domain (Vite dev proxy hoặc nginx reverse proxy) → giảm bề mặt CORS attack.
+3. **SignalR + minimal API** đã built quen với Bearer header; chuyển httpOnly cookie đòi sửa cả hub connection, refresh endpoint, và thêm CSRF middleware — chi phí > lợi ích ở giai đoạn hiện tại.
+
+### Khi nào cần chuyển sang httpOnly cookie
+
+Chuyển **ngay** khi một trong các điều kiện sau xảy ra:
+
+- Frontend deploy **cross-origin** với API (khác domain/port production) — khi đó XSS + CORS misconfig combined risk tăng cao.
+- Đưa token vào URL ở bất kỳ đâu (SignalR query string fallback, OAuth redirect) — token sẽ bị log.
+- Xuất hiện **stored XSS** vulnerability trong admin UI (render KB content, chat history từ DB → DOM không sanitize).
+
+### Hardening tối thiểu đã làm (không cần chuyển cookie)
+
+Khi chưa chuyển httpOnly cookie, đã/đang áp dụng các biện pháp giảm XSS surface:
+
+- [x] Access token TTL 15 phút (`Jwt:ExpirationMinutes=15`)
+- [x] Refresh token rotation — mỗi lần refresh revoke token cũ, tạo token mới (`RevokeRefreshTokenAsync` + `CreateRefreshTokenAsync`)
+- [x] Logout revoke refresh token server-side
+- [x] CSP header (nếu frontend chưa có → cần thêm `Content-Security-Policy` với `script-src 'self'` thay vì `'unsafe-inline'`)
+- [ ] Frontend sanitize mọi output render từ DB (React `{}` escape mặc định, nhưng cần review `dangerouslySetInnerHTML` nếu có)
+- [ ] HttpOnly + Secure + SameSite flags cho cookie hiện tại (nếu dùng session cookie cho mục đích khác — chưa thấy trong code)
+
+**Kết luận**: localStorage chấp nhận được với TTL 15 phút + refresh rotation + cùng origin. Chuyển httpOnly cookie là bước **production hardening nên làm trước khi expose public Internet** — ghi vào backlog, không chặn Task 7.
+
+---
+
+
+
+

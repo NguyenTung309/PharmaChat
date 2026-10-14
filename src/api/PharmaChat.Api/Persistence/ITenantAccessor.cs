@@ -10,16 +10,12 @@ public sealed class TenantAccessor : ITenantAccessor
     private Guid _tenantId;
     private bool _isSet;
 
-    public Guid TenantId
-    {
-        get
-        {
-            if (!_isSet)
-                throw new InvalidOperationException("TenantId has not been set. Ensure middleware runs before service resolution.");
-            return _tenantId;
-        }
-    }
+    public Guid TenantId => _tenantId;
 
+    public bool IsSet => _isSet;
+
+    // Scopes without a JWT (webhook handler, background workers, SignalR hub
+    // invocations) get Guid.Empty; EF query filters then fail closed instead of throwing.
     public void Set(Guid tenantId)
     {
         _tenantId = tenantId;

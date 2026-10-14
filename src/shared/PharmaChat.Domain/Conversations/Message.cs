@@ -35,4 +35,9 @@ public sealed class Message : BaseEntity, ITenantOwned
     {
         MetadataJson = metadataJson;
     }
+
+    public void SetSentAt(DateTimeOffset sentAt)
+    {
+        SentAt = sentAt;
+    }
 }

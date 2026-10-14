@@ -10,7 +10,8 @@ public sealed record ChatAgentRequest(
     string? SourcePlatform = null,
     string? CustomSystemPrompt = null,
     IReadOnlyList<string>? ContactFacts = null,
-    IReadOnlyList<string>? KbModuleCodes = null
+    IReadOnlyList<string>? KbModuleCodes = null,
+    Guid? ContactId = null
 );
 
 public sealed record ChatTurn(string Role, string Content);

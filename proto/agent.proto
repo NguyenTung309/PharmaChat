@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+option csharp_namespace = "PharmaChat.AgentService";
+
+package pharmachat.agent;
+
+service ChatAgent {
+  rpc ChatReply (ChatRequest) returns (ChatResponse);
+}
+
+message ChatTurn {
+  string role = 1;
+  string content = 2;
+}
+
+message RagCitation {
+  string kb_version_id = 1;
+  string module_code = 2;
+  string snippet = 3;
+  float score = 4;
+}
+
+message ChatRequest {
+  string tenant_id = 1;
+  string conversation_id = 2;
+  string user_text = 3;
+  string kb_module_code = 4;
+  repeated string kb_module_codes = 5;
+  repeated ChatTurn history = 6;
+  string sender_handle = 7;
+  string source_platform = 8;
+  string contact_id = 9;
+  repeated string contact_facts = 10;
+}
+
+message ChatResponse {
+  string text = 1;
+  repeated RagCitation citations = 2;
+  int32 input_tokens = 3;
+  int32 output_tokens = 4;
+  double usd_cost = 5;
+  int64 latency_ms = 6;
+  string intent = 7;
+  bool blocked = 8;
+  string block_reason = 9;
+  bool escalate = 10;
+}

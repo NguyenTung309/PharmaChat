@@ -2,6 +2,7 @@ namespace PharmaChat.Agents.Core.Skills;
 
 public sealed class IntentClassifier
 {
+    // Keywords are stored already normalized (no diacritics, lowercase)
     private static readonly Dictionary<string, string[]> IntentKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
         ["product_inquiry"] = new[] { "san pham", "cong dung", "tac dung", "tot cho", "co ban", "giai phap", "thuoc", "boganic", "glucosamine", "bo gan", "men gan" },
@@ -12,7 +13,7 @@ public sealed class IntentClassifier
 
     public string Classify(string text)
     {
-        var normalizedText = text.ToLowerInvariant().Normalize();
+        var normalizedText = VietnameseNormalizer.Normalize(text);
 
         foreach (var intent in IntentKeywords)
         {

@@ -6,6 +6,8 @@ public sealed class Contact : BaseEntity, ITenantOwned
 {
     public Guid TenantId { get; private set; }
     public string DisplayName { get; private set; } = string.Empty;
+    /// <summary>Platform-scoped external ID (e.g. Messenger PSID). Scoped by (TenantId, ExternalId).</summary>
+    public string? ExternalId { get; private set; }
     public string? Phone { get; private set; }
     public string? Email { get; private set; }
     public string Locale { get; private set; } = "vi-VN";
@@ -14,13 +16,14 @@ public sealed class Contact : BaseEntity, ITenantOwned
 
     private Contact() { }
 
-    public static Contact Create(Guid tenantId, string displayName, string? phone = null, string? email = null)
+    public static Contact Create(Guid tenantId, string displayName, string? phone = null, string? email = null, string? externalId = null)
     {
         return new Contact
         {
             Id = Guid.NewGuid(),
             TenantId = tenantId,
             DisplayName = displayName,
+            ExternalId = externalId,
             Phone = phone,
             Email = email,
             CreatedAt = DateTimeOffset.UtcNow,

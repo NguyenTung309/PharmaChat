@@ -1,0 +1,25 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+COPY src/shared/PharmaChat.Domain/PharmaChat.Domain.csproj shared/PharmaChat.Domain/
+COPY src/shared/PharmaChat.Application/PharmaChat.Application.csproj shared/PharmaChat.Application/
+COPY src/shared/PharmaChat.Infrastructure/PharmaChat.Infrastructure.csproj shared/PharmaChat.Infrastructure/
+COPY src/agents/PharmaChat.Agents.Core/PharmaChat.Agents.Core.csproj agents/PharmaChat.Agents.Core/
+COPY src/agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj agents/PharmaChat.AgentService/
+COPY proto/agent.proto proto/agent.proto
+RUN dotnet restore agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj
+
+COPY src/shared/ shared/
+COPY src/api/ api/
+COPY src/agents/ agents/
+COPY proto/ proto/
+RUN mkdir -p /proto && cp /src/proto/agent.proto /proto/agent.proto
+
+RUN dotnet publish agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj -c Release -o /app/publish
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+ENV ASPNETCORE_URLS=http://+:5001
+EXPOSE 5001
+ENTRYPOINT ["dotnet", "PharmaChat.AgentService.dll"]

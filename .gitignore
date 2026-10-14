@@ -1,3 +1,6 @@
+# Secret files — never commit real secrets
+.env
+
 # Build outputs
 bin/
 obj/
@@ -24,3 +27,13 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Backups & screenshots
+*.bak
+screenshot*.png
+
+# Junk
+gen2.py
+create_compliance.py
+nul
+

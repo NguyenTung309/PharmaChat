@@ -26,7 +26,8 @@ public class Repository<T> : IRepository<T> where T : BaseEntity
 
     public virtual async Task<T?> GetByIdAsync(Guid id)
     {
-        return await _dbSet.FindAsync(id);
+        // FirstOrDefaultAsync (not FindAsync) so tenant global query filters apply.
+        return await _dbSet.FirstOrDefaultAsync(e => e.Id == id);
     }
 
     public virtual async Task<IReadOnlyList<T>> GetAllAsync()

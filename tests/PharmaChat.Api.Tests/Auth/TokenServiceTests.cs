@@ -32,7 +32,7 @@ public class TokenServiceTests
         var role = "Admin";
 
         // Act
-        var token = _tokenService.GenerateToken(userId, tenantId, email, role);
+        var token = _tokenService.GenerateAccessToken(userId, tenantId, email, role);
 
         // Assert
         token.Should().NotBeNullOrEmpty();
@@ -63,7 +63,7 @@ public class TokenServiceTests
         var role = "Admin";
 
         // Act
-        var token = _tokenService.GenerateToken(userId, tenantId, email, role);
+        var token = _tokenService.GenerateAccessToken(userId, tenantId, email, role);
 
         // Assert
         var handler = new JwtSecurityTokenHandler();
@@ -83,7 +83,7 @@ public class TokenServiceTests
         var role = "Admin";
 
         // Act
-        var token = _tokenService.GenerateToken(userId, tenantId, email, role);
+        var token = _tokenService.GenerateAccessToken(userId, tenantId, email, role);
 
         // Assert
         var handler = new JwtSecurityTokenHandler();
@@ -93,3 +93,4 @@ public class TokenServiceTests
             c.Type == JwtRegisteredClaimNames.Jti);
     }
 }
+

@@ -14,8 +14,7 @@ public sealed class TenantMiddleware
 
     public async Task InvokeAsync(HttpContext context, TenantAccessor tenantAccessor)
     {
-        tenantAccessor.Clear();
-
+        // Set tenant from JWT if available
         var tenantIdClaim = context.User?.FindFirst("tenant_id")?.Value;
         if (Guid.TryParse(tenantIdClaim, out var tenantId))
         {

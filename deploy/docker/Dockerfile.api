@@ -1,0 +1,32 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+# Copy csproj files and restore
+COPY src/shared/PharmaChat.Domain/PharmaChat.Domain.csproj shared/PharmaChat.Domain/
+COPY src/shared/PharmaChat.Application/PharmaChat.Application.csproj shared/PharmaChat.Application/
+COPY src/shared/PharmaChat.Infrastructure/PharmaChat.Infrastructure.csproj shared/PharmaChat.Infrastructure/
+COPY src/agents/PharmaChat.Agents.Core/PharmaChat.Agents.Core.csproj agents/PharmaChat.Agents.Core/
+COPY src/api/PharmaChat.Api/PharmaChat.Api.csproj api/PharmaChat.Api/
+COPY proto/agent.proto proto/agent.proto
+RUN dotnet restore api/PharmaChat.Api/PharmaChat.Api.csproj
+
+# Copy source
+COPY src/shared/ shared/
+COPY src/api/ api/
+COPY src/agents/ agents/
+COPY proto/ proto/
+# SQL migration scripts (csproj Content Include -> copied into publish output)
+COPY deploy/ deploy/
+
+# Proto: csproj refs ../../../proto/agent.proto from /src/api/PharmaChat.Api/
+RUN mkdir -p /proto && cp /src/proto/agent.proto /proto/agent.proto
+
+# Publish
+RUN dotnet publish api/PharmaChat.Api/PharmaChat.Api.csproj -c Release -o /app/publish
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+ENV ASPNETCORE_URLS=http://+:5000
+EXPOSE 5000
+ENTRYPOINT ["dotnet", "PharmaChat.Api.dll"]

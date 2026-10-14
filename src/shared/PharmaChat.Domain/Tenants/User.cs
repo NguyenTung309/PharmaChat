@@ -58,4 +58,10 @@ public sealed class User : BaseEntity, ITenantOwned
         IsActive = false;
         Touch();
     }
+
+    public void Activate()
+    {
+        IsActive = true;
+        Touch();
+    }
 }

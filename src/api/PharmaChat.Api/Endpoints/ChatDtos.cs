@@ -39,3 +39,6 @@ public record CustomerMemoryResponse(List<MemoryItem> Memories);
 public record MemoryItem(string Type, string Content, decimal Confidence);
 
 public record ChatErrorResponse(string Error);
+
+// Webhook inbound result (includes conversation ID for downstream use)
+public record InboundMessageResult(Guid ConversationId, Guid ContactId, MessageResponse Message);

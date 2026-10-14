@@ -1,8 +1,8 @@
 # CONTEXT.md — PharmaChat: AI Agent Chat cho cong ty duoc pham
 
-> Phien ban: 0.2 (cap nhat sau brainstorming 25 cau)
+> Phien ban: 0.5 (cap nhat performance optimization)
 > Ngay tao: 2026-09-09
-> Cap nhat: 2026-09-09
+> Cap nhat: 2026-09-14
 > Trang thai: APPROVED
 
 ---
@@ -256,3 +256,81 @@ Admin cau hinh LLM va Embedding tu UI, khong hardcode trong code:
 - Khong the dung Webhook cho outbound — Webhook chi cho inbound
 - Toc do tong: KH gui tin → AI tra loi: ~3-5 giay
 - Sale thay tin nhan: < 1 giay (SignalR)
+
+
+
+### AD-004: Self-learning Pattern Detection
+- **Decision:** LLM-based (OpenAI GPT-5.5) phan tich chat logs, phat hien cau hoi pho bien. Claude se duoc thay the sau.
+- **Rationale:** Hieu nghia context, goi y cau tra loi chinh xac. Chi tốn ~.01-0.05/lan.
+- **Alternatives considered:** Keyword frequency (don gian nhung khong hieu context, sai nhieu)
+- **Config:** OpenAI:ApiKey trong appsettings.json. Fallback to frequency analysis neu khong co API key.
+## 29. Architecture Decisions
+
+### AD-001: Message Queue Strategy
+- **Decision:** Channel<T> in-process cho MVP (TASK-14), RabbitMQ + MassTransit khi deploy Docker (TASK-22)
+- **Rationale:** VPS 8GB 1 instance, Channel<T> du do performance va don gian. RabbitMQ can multi-instance scaling khi can.
+- **Upgrade path:** TASK-22 migrate Channel<T> → MassTransit + RabbitMQ
+- **Alternatives considered:** RabbitMQ ngay tu dau (overkill cho 1 instance), Redis Stream (phuc tap hon Channel<T>)
+
+### AD-002: Retry Strategy for Meta Graph API
+- **Decision:** Polly retry 3 attempts, exponential backoff (1s, 2s, 4s), retry on 429/5xx only
+- **Rationale:** Meta API hay rate limit (429), server errors (5xx) co the recover. Client errors (400/401/403) khong retry.
+- **Fallback:** SignalR NotificationEvent broadcast khi fail sau retries
+
+### AD-003: Webhook Processing Pattern
+- **Decision:** Fire-and-forget voi background processing (TASK-13)
+- **Rationale:** Meta webhook timeout 20s, AI pipeline mat 3-5s. Xu ly trong request thread se timeout.
+- **Trade-off:** Mat message neu server crash truoc khi xuly xong. Acceptable cho MVP.
+- **Upgrade path:** Persistent queue (RabbitMQ) trong TASK-22
+## 28. Performance Optimization Strategy (✅ IMPLEMENTED — v0.4)
+
+### Muc tieu (da dat)
+- Chat reply latency p95: < 5s ✅ (cached path: ~2100ms)
+- Conversation list load p95: < 100ms ✅ (N+1 fix: 3 queries total)
+- RAG retrieval p95: < 200ms ✅ (embedding cache hit: 0ms)
+
+### 6 Bottlenecks — Status
+
+| # | Bottleneck | Fix | Status |
+|---|---|---|---|
+| 1 | Embedding khong cache | IMemoryCache (in-process, 2048 entries, TTL 5min) | ✅ DONE |
+| 2 | EF N+1 queries | Batch load: contacts + messages (3 queries total) | ✅ DONE |
+| 3 | Khong co Redis cache | CachedContactMemoryProvider + CachedConversationMeta | ✅ DONE |
+| 4 | Qdrant HttpClient sai | IHttpClientFactory + Polly retry (3x exponential) | ✅ DONE |
+| 5 | ChatAgent sequential | Task.WhenAll(RAG + memory) parallel | ✅ DONE |
+| 6 | Compliance Contains() | Regex word boundaries + whitelist ( TASK-11) | 📋 TODO |
+
+### Cache Strategy (actual implementation)
+
+| Cache | Key format | TTL | Type | Savings |
+|---|---|---|---|---|
+| Embedding | sha256(query)[0..16] | 5 min | IMemoryCache (in-process) | -200ms + cost 30-50% |
+| Contact memory | pharmachat_cm:{tenant}:{contact} | 5 min | Redis (IDistributedCache) | -100ms |
+| Conversation detail | pharmachat_conv:{id}:detail | 5 min | Redis (IDistributedCache) | -100ms |
+| ~~LLM/Embedding config~~ | ~~cfg:{tenant}:llm~~ | ~~10 min~~ | ~~Redis~~ | DELETED (dead code) |
+
+### Pipeline Parallelization (implemented)
+
+`
+Phase 1: Quick checks        < 1ms     (toxicity + intent + cost)
+Phase 2: RAG + Memory        ~200-400ms (Task.WhenAll, parallel)
+Phase 3: LLM call            ~2000-4000ms (Claude API)
+Phase 4: Compliance          < 5ms     (keyword matching)
+Total (cached):              ~2100ms
+Total (uncached):            ~2500-4400ms
+`
+
+### Bugs Found and Fixed
+
+| Bug | Severity | Root cause | Fix |
+|---|---|---|---|
+| CachedConfigService deserialize fail | CRITICAL | LlmConfig has private setters → System.Text.Json silent fail | Deleted (dead code — config from appsettings.json) |
+| CachedConversationMeta TTL too short | MEDIUM | 30s TTL → Redis roundtrip overhead > benefit | Updated to 5 minutes |
+| ChatService missing cache injection | MEDIUM | Constructor missing CachedConversationMeta parameter | Fixed constructor + DI registration |
+| ChatServiceTests IDistributedCache mock | LOW | NSubstitute type mismatch for async method | Created InMemoryDistributedCache test helper |
+
+### Meta config — test sau
+Meta OAuth/Webhook can Facebook Developer App credentials. Config sau khi TASK-12 implement.
+
+
+

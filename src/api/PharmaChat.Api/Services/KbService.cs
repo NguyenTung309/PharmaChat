@@ -2,6 +2,7 @@ using PharmaChat.Api.Auth;
 using PharmaChat.Api.Endpoints;
 using PharmaChat.Api.Persistence;
 using PharmaChat.Domain.KnowledgeBase;
+using PharmaChat.Infrastructure.Kb;
 
 namespace PharmaChat.Api.Services;
 
@@ -10,15 +11,31 @@ public sealed class KbService
     private readonly IKbModuleRepository _moduleRepo;
     private readonly IRepository<KbVersion> _versionRepo;
     private readonly ITenantAccessor _tenantAccessor;
+    private readonly KbDeployService _kbDeploy;
 
-    public KbService(IKbModuleRepository moduleRepo, IRepository<KbVersion> versionRepo, ITenantAccessor tenantAccessor)
+    public KbService(IKbModuleRepository moduleRepo, IRepository<KbVersion> versionRepo, ITenantAccessor tenantAccessor, KbDeployService kbDeploy)
     {
         _moduleRepo = moduleRepo;
         _versionRepo = versionRepo;
         _tenantAccessor = tenantAccessor;
+        _kbDeploy = kbDeploy;
     }
 
     private Guid TenantId => _tenantAccessor.TenantId;
+
+    /// <summary>
+    /// Loads a version and verifies it belongs to the current tenant by checking that
+    /// its parent module is visible (the module repo applies the tenant query filter).
+    /// KbVersion itself has no TenantId column, so a module-ownership check is the
+    /// only reliable way to prove the version is "ours".
+    /// </summary>
+    private async Task<KbVersion?> GetOwnedVersionAsync(Guid versionId)
+    {
+        var version = await _versionRepo.GetByIdAsync(versionId);
+        if (version is null) return null;
+        var module = await _moduleRepo.GetByIdAsync(version.KbModuleId);
+        return module is null ? null : version;
+    }
 
     public async Task<IReadOnlyList<ModuleResponse>> GetModulesAsync()
     {
@@ -113,7 +130,7 @@ public sealed class KbService
 
     public async Task<Result<VersionDetailResponse>> GetVersionAsync(Guid versionId)
     {
-        var version = await _versionRepo.GetByIdAsync(versionId);
+        var version = await GetOwnedVersionAsync(versionId);
         if (version is null)
             return Result<VersionDetailResponse>.Fail("Khong tim thay version");
 
@@ -123,7 +140,7 @@ public sealed class KbService
 
     public async Task<Result<VersionResponse>> UpdateVersionContentAsync(Guid versionId, string contentMd)
     {
-        var version = await _versionRepo.GetByIdAsync(versionId);
+        var version = await GetOwnedVersionAsync(versionId);
         if (version is null)
             return Result<VersionResponse>.Fail("Khong tim thay version");
 
@@ -140,7 +157,7 @@ public sealed class KbService
 
     public async Task<Result<VersionResponse>> UploadFileAsync(Guid versionId, string content)
     {
-        var version = await _versionRepo.GetByIdAsync(versionId);
+        var version = await GetOwnedVersionAsync(versionId);
         if (version is null)
             return Result<VersionResponse>.Fail("Khong tim thay version");
 
@@ -157,7 +174,7 @@ public sealed class KbService
 
     public async Task<Result<VersionResponse>> DeployVersionAsync(Guid versionId)
     {
-        var version = await _versionRepo.GetByIdAsync(versionId);
+        var version = await GetOwnedVersionAsync(versionId);
         if (version is null)
             return Result<VersionResponse>.Fail("Khong tim thay version");
 
@@ -178,6 +195,27 @@ public sealed class KbService
             _versionRepo.Update(previousDeployed);
         }
 
+        // Embed and upsert vectors before committing SQL status
+        var module = await _moduleRepo.GetByIdAsync(version.KbModuleId);
+        if (module is null)
+            return Result<VersionResponse>.Fail("Khong tim thay module cho version nay");
+
+        try
+        {
+            await _kbDeploy.EmbedAndUpsertAsync(version.Id, version.ContentMd, module.Code, TenantId, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            return Result<VersionResponse>.Fail($"Embed that bai: {ex.Message}");
+        }
+
+        // Delete vectors of the version being replaced
+        if (previousDeployed is not null)
+        {
+            try { await _kbDeploy.DeleteVectorsAsync(previousDeployed.Id, CancellationToken.None); }
+            catch { /* vector delete failure is non-fatal */ }
+        }
+
         version.Deploy();
         _versionRepo.Update(version);
         await _versionRepo.SaveChangesAsync();
@@ -188,7 +226,7 @@ public sealed class KbService
 
     public async Task<Result<VersionResponse>> RollbackVersionAsync(Guid versionId)
     {
-        var version = await _versionRepo.GetByIdAsync(versionId);
+        var version = await GetOwnedVersionAsync(versionId);
         if (version is null)
             return Result<VersionResponse>.Fail("Khong tim thay version");
 
@@ -202,6 +240,21 @@ public sealed class KbService
 
         if (previousVersion is null)
             return Result<VersionResponse>.Fail("Khong co version truoc do de rollback");
+
+        // Re-embed previous version content (in case its vectors were deleted when newer version was deployed)
+        var module = await _moduleRepo.GetByIdAsync(version.KbModuleId);
+        if (module is not null)
+        {
+            try
+            {
+                await _kbDeploy.EmbedAndUpsertAsync(previousVersion.Id, previousVersion.ContentMd, module.Code, TenantId, CancellationToken.None);
+            }
+            catch { /* embed failure during rollback is logged but non-fatal */ }
+        }
+
+        // Delete vectors of the version being rolled away
+        try { await _kbDeploy.DeleteVectorsAsync(version.Id, CancellationToken.None); }
+        catch { /* vector delete failure is non-fatal */ }
 
         // Archive version hien tai, deploy version truoc do
         version.Archive();

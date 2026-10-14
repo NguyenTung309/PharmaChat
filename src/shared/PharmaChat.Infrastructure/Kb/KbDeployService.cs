@@ -6,12 +6,12 @@ using PharmaChat.Infrastructure.Rag;
 
 namespace PharmaChat.Infrastructure.Kb;
 
-public sealed partial class KbDeployService(
+public partial class KbDeployService(
     IEmbeddingProvider embedder,
     IVectorStore store,
     ILogger<KbDeployService> logger)
 {
-    public async Task<int> EmbedAndUpsertAsync(Guid kbVersionId, string contentMd, string moduleCode, Guid tenantId, CancellationToken ct)
+    public virtual async Task<int> EmbedAndUpsertAsync(Guid kbVersionId, string contentMd, string moduleCode, Guid tenantId, CancellationToken ct)
     {
         var chunks = ChunkContent(contentMd);
         if (chunks.Count == 0) return 0;
@@ -91,10 +91,14 @@ public sealed partial class KbDeployService(
         }
     }
 
-    public async Task DeleteVectorsAsync(Guid kbVersionId, CancellationToken ct)
+    public virtual async Task DeleteVectorsAsync(Guid kbVersionId, CancellationToken ct)
     {
-        var pointIds = Enumerable.Range(0, 100).Select(index => ChunkPointId(kbVersionId, index)).Take(100);
-        await store.DeleteAsync("kb_versions", pointIds, ct).ConfigureAwait(false);
+        var filters = new List<VectorMetadataFilter>
+        {
+            new("kb_version_id", [kbVersionId.ToString()])
+        };
+        await store.DeleteByFilterAsync("kb_versions", filters, ct).ConfigureAwait(false);
+        LogDeleted(logger, kbVersionId);
     }
 
     internal static string ChunkPointId(Guid versionId, int chunkIndex)
@@ -127,4 +131,7 @@ public sealed partial class KbDeployService(
 
     [LoggerMessage(EventId = 8002, Level = LogLevel.Warning, Message = "KB embed retry (attempt {Attempt}/{MaxAttempts}): {Reason}")]
     private static partial void LogEmbedRetry(ILogger logger, int attempt, int maxAttempts, string reason);
+
+    [LoggerMessage(EventId = 8003, Level = LogLevel.Information, Message = "KB delete vectors: versionId={VersionId}")]
+    private static partial void LogDeleted(ILogger logger, Guid versionId);
 }

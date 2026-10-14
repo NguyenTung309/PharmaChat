@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using OpenAI;
 using OpenAI.Embeddings;
+using System.ClientModel;
 
 namespace PharmaChat.Infrastructure.Rag;
 
@@ -10,9 +11,16 @@ public sealed class EmbeddingOptions
     public string ApiKey { get; set; } = string.Empty;
     public string Model { get; set; } = "text-embedding-3-large";
     public int Dimension { get; set; } = 3072;
+    public string BaseUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Fallback BaseUrl from OpenAI config when Embedding:BaseUrl is empty.
+    /// Set by Program.cs after loading both config sections.
+    /// </summary>
+    public string? OpenAiBaseUrlFallback { get; set; }
 }
 
-public sealed class OpenAiEmbeddingProvider : IEmbeddingProvider
+public class OpenAiEmbeddingProvider : IEmbeddingProvider
 {
     private readonly EmbeddingOptions _options;
     private readonly EmbeddingClient _client;
@@ -28,10 +36,24 @@ public sealed class OpenAiEmbeddingProvider : IEmbeddingProvider
         if (string.IsNullOrWhiteSpace(_options.ApiKey))
             throw new InvalidOperationException("Embedding:ApiKey not configured.");
 
-        _client = new EmbeddingClient(_options.Model, _options.ApiKey);
+        var baseUrl = !string.IsNullOrWhiteSpace(_options.BaseUrl)
+            ? _options.BaseUrl
+            : _options.OpenAiBaseUrlFallback;
+
+        if (!string.IsNullOrWhiteSpace(baseUrl))
+        {
+            var clientOptions = new OpenAIClientOptions { Endpoint = new Uri(baseUrl) };
+            var openaiClient = new OpenAIClient(new ApiKeyCredential(_options.ApiKey), clientOptions);
+            _client = openaiClient.GetEmbeddingClient(_options.Model);
+            _logger.LogInformation("Embedding client using custom endpoint {BaseUrl}", baseUrl);
+        }
+        else
+        {
+            _client = new EmbeddingClient(_options.Model, _options.ApiKey);
+        }
     }
 
-    public async Task<ReadOnlyMemory<float>> EmbedAsync(string text, CancellationToken ct = default)
+    public virtual async Task<ReadOnlyMemory<float>> EmbedAsync(string text, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
 
