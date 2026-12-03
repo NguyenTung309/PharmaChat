@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import { apiClient } from '../lib/apiClient'
+import { stopConnection } from '../lib/signalRClient'
+import { queryClient } from '../lib/queryClient'
 
 export interface User {
   id: string
@@ -7,6 +9,7 @@ export interface User {
   displayName: string
   tenantId: string
   role: string
+  mustChangePassword: boolean
 }
 
 interface AuthState {
@@ -15,7 +18,8 @@ interface AuthState {
   isLoading: boolean
   isAuthenticated: boolean
   login: (email: string, password: string) => Promise<void>
-  logout: () => void
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>
+  logout: () => Promise<void>
   initialize: () => Promise<void>
 }
 
@@ -30,6 +34,13 @@ interface MeResponse {
   email: string
   tenantId: string
   role: string
+  mustChangePassword: boolean
+}
+
+function persistSession(response: LoginResponse) {
+  localStorage.setItem('pharmachat_token', response.accessToken)
+  localStorage.setItem('pharmachat_refresh_token', response.refreshToken)
+  localStorage.setItem('pharmachat_user', JSON.stringify(response.user))
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
@@ -41,9 +52,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   login: async (email: string, password: string) => {
     const response = await apiClient.post<LoginResponse>('/auth/login', { email, password }, { skipAuth: true })
 
-    localStorage.setItem('pharmachat_token', response.accessToken)
-    localStorage.setItem('pharmachat_refresh_token', response.refreshToken)
-    localStorage.setItem('pharmachat_user', JSON.stringify(response.user))
+    persistSession(response)
 
     set({
       token: response.accessToken,
@@ -52,20 +61,29 @@ export const useAuthStore = create<AuthState>((set) => ({
     })
   },
 
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const response = await apiClient.post<LoginResponse>('/auth/change-password', { currentPassword, newPassword })
+    persistSession(response)
+    set({ token: response.accessToken, user: response.user, isAuthenticated: true })
+  },
+
   logout: async () => {
     const refreshToken = localStorage.getItem('pharmachat_refresh_token')
-    if (refreshToken) {
-      try {
-        await apiClient.post('/auth/logout', { refreshToken })
-      } catch {
-        // Best-effort revoke — proceed with local cleanup regardless
-      }
-    }
-
+    const accessToken = localStorage.getItem('pharmachat_token')
     localStorage.removeItem('pharmachat_token')
     localStorage.removeItem('pharmachat_refresh_token')
     localStorage.removeItem('pharmachat_user')
     set({ user: null, token: null, isAuthenticated: false })
+    await queryClient.cancelQueries()
+    queryClient.clear()
+    await Promise.allSettled([
+      stopConnection(),
+      ...(refreshToken ? [apiClient.post('/auth/logout', { refreshToken }, {
+        skipAuth: true,
+        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+        signal: AbortSignal.timeout(5000),
+      })] : []),
+    ])
   },
 
   initialize: async () => {
@@ -88,6 +106,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         email: meResponse.email,
         tenantId: meResponse.tenantId,
         role: meResponse.role,
+        mustChangePassword: meResponse.mustChangePassword,
       }
 
       localStorage.setItem('pharmachat_user', JSON.stringify(user))

@@ -5,24 +5,53 @@ using PharmaChat.Api.Persistence;
 using PharmaChat.Domain.Compliance;
 using PharmaChat.Domain.Contacts;
 using PharmaChat.Domain.Conversations;
+using PharmaChat.Domain.Orders;
+using System.Text.Json;
 
 namespace PharmaChat.Api.Services;
 
 public sealed class ChatService
 {
     private readonly AppDbContext _context;
-    private readonly CachedConversationMeta _cache;
+    private readonly DurableMessageService? _durable;
 
-    public ChatService(AppDbContext context, CachedConversationMeta cache)
+    public ChatService(AppDbContext context, DurableMessageService? durable = null)
     {
         _context = context;
-        _cache = cache;
+        _durable = durable;
     }
 
-    public async Task<IReadOnlyList<ConversationResponse>> GetConversationsAsync()
+    public async Task<ConversationListPage> QueryConversationsAsync(string? search, string? replyMode, Guid? pageId, int page, int pageSize, Guid actor)
+    {
+        var query = _context.Conversations.AsNoTracking().Where(c => c.Platform == "messenger");
+        if (pageId.HasValue)
+        {
+            var asset = await _context.MetaAssets.SingleOrDefaultAsync(a => a.Id == pageId && a.AssetType == "page" && a.IsActive);
+            if (asset is null) throw new ArgumentException("Invalid page.");
+            query = query.Where(c => c.PageId == asset.ExternalId);
+        }
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim();
+            query = query.Where(c => _context.Contacts.Any(contact => contact.Id == c.ContactId &&
+                (contact.DisplayName.Contains(term) || (contact.Phone != null && contact.Phone.Contains(term)))));
+        }
+        var all = await query.CountAsync();
+        var ai = await query.CountAsync(c => c.ReplyMode == "ai");
+        if (replyMode is not null) query = query.Where(c => c.ReplyMode == replyMode);
+        var total = await query.CountAsync();
+        var ids = await query.OrderByDescending(c => c.LastMessageAt ?? c.CreatedAt).ThenBy(c => c.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize).Select(c => c.Id).ToListAsync();
+        var items = await GetConversationsAsync(ids, actor);
+        return new(items, total, page, pageSize, new(all, ai, all - ai));
+    }
+
+    public async Task<IReadOnlyList<ConversationResponse>> GetConversationsAsync(List<Guid>? ids = null, Guid? actor = null)
     {
         var conversations = await _context.Conversations
+            .Where(c => ids == null || ids.Contains(c.Id))
             .OrderByDescending(c => c.LastMessageAt)
+            .ThenBy(c => c.Id)
             .ToListAsync();
 
         if (conversations.Count == 0)
@@ -44,9 +73,14 @@ public sealed class ChatService
         var lastMessages = await _context.Messages
             .Where(m => convIds.Contains(m.ConversationId))
             .GroupBy(m => m.ConversationId)
-            .Select(g => g.OrderByDescending(m => m.SentAt).First())
+            .Select(g => g.OrderByDescending(m => m.Sequence).ThenByDescending(m => m.SentAt).First())
             .ToListAsync();
         var lastMsgDict = lastMessages.ToDictionary(m => m.ConversationId);
+        var lastResponses = await ProjectMessagesAsync(lastMessages);
+        var pages = await _context.MetaAssets.Where(a => a.AssetType == "page").ToListAsync();
+        var attention = await _context.Notifications.Where(n =>
+            !_context.NotificationReads.Any(r => r.NotificationId == n.Id && r.UserId == actor))
+            .Select(n => n.ConversationId ?? _context.BackgroundJobs.Where(j => j.Id == n.JobId).Select(j => j.ConversationId).FirstOrDefault()).ToListAsync();
 
         return conversations.Select(conv =>
         {
@@ -58,26 +92,20 @@ public sealed class ChatService
                 conv.Id,
                 conv.Platform,
                 new ContactInfo(contact?.Id ?? Guid.Empty, contact?.DisplayName ?? "Unknown", contact?.Phone),
-                lastMsg is not null ? ToMessageResponse(lastMsg) : null,
+                lastMsg is not null ? lastResponses[lastMsg.Id] : null,
                 conv.Status,
                 null,
-                conv.LastMessageAt ?? conv.CreatedAt);
+                conv.LastMessageAt ?? conv.CreatedAt, conv.Revision, conv.ReplyMode, conv.ModeRevision, conv.PageId,
+                pages.FirstOrDefault(p => p.ExternalId == conv.PageId)?.Name, attention.Contains(conv.Id));
         }).ToList();
     }
 
     public async Task<ConversationDetailResponse?> GetConversationDetailAsync(Guid conversationId)
     {
-        // Fetch the conversation first: the global tenant query filter ensures this
-        // only returns conversations belonging to the current tenant.  This also
-        // prevents a cross-tenant cache hit — the cache is keyed by conversationId
-        // alone, so without this check tenant B could read tenant A's cached data.
+        // The global tenant filter authorizes the detail lookup.
         var conv = await _context.Conversations.FirstOrDefaultAsync(c => c.Id == conversationId);
         if (conv is null)
             return null;
-
-        var cached = await _cache.GetDetailAsync(conversationId).ConfigureAwait(false);
-        if (cached is not null)
-            return cached;
 
         // Sequential on purpose: DbContext is not thread-safe, and firing these as
         // parallel tasks on the same instance throws "A second operation was started
@@ -90,7 +118,8 @@ public sealed class ChatService
         // Newest 50, then reverse for chronological display
         var messages = (await _context.Messages
             .Where(m => m.ConversationId == conversationId)
-            .OrderByDescending(m => m.SentAt)
+            .OrderByDescending(m => m.Sequence)
+            .ThenByDescending(m => m.SentAt)
             .Take(50)
             .ToListAsync())
             .AsEnumerable()
@@ -104,23 +133,44 @@ public sealed class ChatService
                 .ToListAsync()
             : new List<ContactMemory>();
 
+        var responses = await ProjectMessagesAsync(messages);
         var result = new ConversationDetailResponse(
             conv.Id,
             conv.Platform,
             new ContactInfo(contact?.Id ?? Guid.Empty, contact?.DisplayName ?? "Unknown", contact?.Phone),
-            messages.Select(ToMessageResponse).ToList(),
-            new CustomerMemoryResponse(memories.Select(m => new MemoryItem(m.MemoryType, m.Content, m.Confidence)).ToList()));
+            messages.Select(m => responses[m.Id]).ToList(),
+            new CustomerMemoryResponse(memories.Select(m => new MemoryItem(m.MemoryType, m.Content, m.Confidence)).ToList()),
+            conv.Revision, conv.ReplyMode == "ai" && await _context.BackgroundJobs.AnyAsync(j => j.ConversationId == conv.Id && j.Kind == "agent_turn" &&
+                (j.Status == "pending" || j.Status == "running" || j.Status == "retry_wait")), conv.ReplyMode, conv.ModeRevision, conv.ModeChangedAt, conv.ModeChangedBy,
+            await _context.MetaAssets.Where(p => p.AssetType == "page" && p.ExternalId == conv.PageId).Select(p => p.Name).FirstOrDefaultAsync(),
+            await _context.Users.Where(u => u.Id == conv.ModeChangedBy).Select(u => u.DisplayName).FirstOrDefaultAsync(),
+            await new Sales.CartService(_context).GetAsync(conv.Id),
+            (await _context.Orders.AsNoTracking().Where(o => o.ConversationId == conv.Id).OrderByDescending(o => o.CreatedSequence).Take(20).ToListAsync())
+                .Select(o => new OrderReferenceResponse(o.Id, o.Code, Orders.OrderService.Amount(o.TotalVnd), o.PaymentStatus)).ToArray());
 
-        await _cache.SetDetailAsync(result).ConfigureAwait(false);
 
         return result;
     }
 
-    public async Task<Result<MessageResponse>> SendHumanReplyAsync(Guid conversationId, string content, Guid userId)
+    public async Task<Result<MessageResponse>> SendHumanReplyAsync(Guid conversationId, string content, Guid userId, Guid? clientRequestId = null, long? expectedModeRevision = null)
     {
+        if (string.IsNullOrWhiteSpace(content) || content.Length > 2000) return Result<MessageResponse>.Fail("Tin nhắn không hợp lệ");
+        if (_durable is not null && _context.Database.IsRelational())
+        {
+            try
+            {
+                var queued = await _durable.QueueHumanAsync(conversationId, content, userId, clientRequestId ?? Guid.NewGuid(), expectedModeRevision: expectedModeRevision);
+                return queued is null ? Result<MessageResponse>.Fail("Không tìm thấy hội thoại") : Result<MessageResponse>.Ok(queued);
+            }
+            catch (ArgumentException) { return Result<MessageResponse>.Fail("Yêu cầu gửi tin không hợp lệ"); }
+            catch (ConversationModeConflictException ex) { return Result<MessageResponse>.Fail(ex.Message); }
+        }
         var conv = await _context.Conversations.FirstOrDefaultAsync(c => c.Id == conversationId);
         if (conv is null)
             return Result<MessageResponse>.Fail("Khong tim thay cuoc tro chuyen");
+
+        if (conv.ReplyMode != "human") return Result<MessageResponse>.Fail("takeover_required");
+        if (expectedModeRevision.HasValue && conv.ModeRevision != expectedModeRevision) return Result<MessageResponse>.Fail("mode_changed");
 
         var message = Message.Create(
             conversationId,
@@ -130,8 +180,12 @@ public sealed class ChatService
             content);
 
         _context.Messages.Add(message);
+        message.SetMetadata(JsonSerializer.Serialize(new { senderDisplayName = await _context.Users.Where(u => u.Id == userId).Select(u => u.DisplayName).FirstOrDefaultAsync() }));
         conv.SetLastMessage(message.SentAt);
+        conv.AdvanceRevision();
+        _durable?.AddEvent(conv);
         await _context.SaveChangesAsync();
+        _durable?.Wake();
 
         return Result<MessageResponse>.Ok(ToMessageResponse(message));
     }
@@ -170,7 +224,10 @@ public sealed class ChatService
 
         _context.Messages.Add(message);
         conv.SetLastMessage(message.SentAt);
+        conv.AdvanceRevision();
+        _durable?.AddEvent(conv);
         await _context.SaveChangesAsync();
+        _durable?.Wake();
 
         return Result<InboundMessageResult>.Ok(
             new InboundMessageResult(conv.Id, contact.Id, ToMessageResponse(message)));
@@ -250,11 +307,6 @@ public sealed class ChatService
             .ConfigureAwait(false);
     }
 
-    public async Task InvalidateConversationCacheAsync(Guid conversationId)
-    {
-        await _cache.InvalidateAsync(conversationId).ConfigureAwait(false);
-    }
-
     /// <summary>
     /// Persists a compliance event (block/escalate/disclaimer) for audit trail.
     /// Called after every agent reply that triggered a compliance action.
@@ -280,8 +332,56 @@ public sealed class ChatService
         }
     }
 
-    private static MessageResponse ToMessageResponse(Message msg)
+    private async Task<Dictionary<Guid, MessageResponse>> ProjectMessagesAsync(IReadOnlyList<Message> messages)
     {
-        return new MessageResponse(msg.Id, msg.Direction, msg.SenderType, msg.Content, msg.ContentType, msg.SentAt);
+        var ids = messages.Select(m => m.Id).ToArray();
+        var orderIds = await _context.Orders.AsNoTracking().Where(o => ids.Contains(o.InstructionMessageId))
+            .Select(o => new { o.InstructionMessageId, o.ConversationId, o.Id }).ToDictionaryAsync(o => o.InstructionMessageId);
+        var imageIds = messages.Where(m => m.PaymentImageId.HasValue).Select(m => m.PaymentImageId!.Value).ToList();
+        var assets = await _context.PaymentImageAssets.AsNoTracking().Where(a => imageIds.Contains(a.Id))
+            .Select(a => new { a.Id, a.TenantId, a.ConversationId, Image = new PaymentImageResponse(a.Id, "image/png", a.Sha256, a.Width, a.Height) })
+            .ToDictionaryAsync(a => a.Id);
+        var messageIds = messages.Where(m => m.ContentType == "image").Select(m => m.Id).ToList();
+        var dependencies = messageIds.Count == 0 ? [] : await (from job in _context.BackgroundJobs.AsNoTracking()
+            join parent in _context.BackgroundJobs.AsNoTracking() on job.DependsOnJobId equals parent.Id
+            where job.Kind == "meta_send" && messageIds.Contains(job.MessageId!.Value) && job.Status == "pending" &&
+                parent.TenantId == job.TenantId && parent.ConversationId == job.ConversationId && parent.Status != "succeeded"
+            select new { job.MessageId, ParentMessageId = parent.MessageId, parent.Status }).ToListAsync();
+        return messages.ToDictionary(m => m.Id, m =>
+        {
+            var dependency = dependencies.FirstOrDefault(d => d.MessageId == m.Id);
+            var prerequisite = dependency?.ParentMessageId is Guid parentId ? new PaymentPrerequisiteResponse(parentId,
+                dependency.Status == "delivery_unknown" ? "text_unknown" : dependency.Status is "failed" or "suppressed" ? "text_failed" : "awaiting_text") : null;
+            var asset = m.PaymentImageId is Guid id ? assets.GetValueOrDefault(id) : null;
+            var order = orderIds.GetValueOrDefault(m.Id);
+            return ToMessageResponse(m, asset?.TenantId == m.TenantId && asset.ConversationId == m.ConversationId ? asset.Image : null, prerequisite)
+                with { OrderId = order?.ConversationId == m.ConversationId ? order.Id : null };
+        });
+    }
+
+    public static MessageResponse ToMessageResponse(Message msg) => ToMessageResponse(msg, null, null);
+
+    private static MessageResponse ToMessageResponse(Message msg, PaymentImageResponse? image, PaymentPrerequisiteResponse? prerequisite)
+    {
+        string? senderName = null;
+        PaymentInstructionSnapshot? payment = null;
+        try
+        {
+            using var metadata = JsonDocument.Parse(msg.MetadataJson);
+            if (metadata.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (metadata.RootElement.TryGetProperty("senderDisplayName", out var sender) && sender.ValueKind == JsonValueKind.String)
+                    senderName = sender.GetString();
+                if (metadata.RootElement.TryGetProperty("payment", out var snapshot))
+                {
+                    payment = snapshot.Deserialize<PaymentInstructionSnapshot>(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                    if (payment?.IsValid() != true) payment = null;
+                }
+            }
+        }
+        catch (JsonException) { /* Legacy or malformed metadata must not hide the thread. */ }
+        return new MessageResponse(msg.Id, msg.Direction, msg.SenderType, msg.ContentType == "image" ? "Ảnh thanh toán" : msg.Content, msg.ContentType, msg.SentAt,
+            msg.ConversationId, msg.Sequence, msg.Revision, msg.DeliveryStatus, msg.ProviderMessageId, msg.ClientRequestId,
+            senderName, image, payment, prerequisite);
     }
 }

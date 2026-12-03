@@ -12,6 +12,24 @@ public sealed class Message : BaseEntity, ITenantOwned
     public string ContentType { get; private set; } = "text";
     public string MetadataJson { get; private set; } = "{}";
     public DateTimeOffset SentAt { get; private set; }
+    public long Sequence { get; private set; }
+    public long Revision { get; private set; } = 1;
+    public string DeliveryStatus { get; private set; } = "received";
+    public string? ProviderMessageId { get; private set; }
+    public Guid? ClientRequestId { get; private set; }
+    public long? ReplyToSequence { get; private set; }
+    public Guid? PaymentImageId { get; private set; }
+
+    public void SetPaymentImage(Guid assetId)
+    {
+        if (ContentType != "image" || assetId == Guid.Empty || PaymentImageId.HasValue) throw new ArgumentException("Invalid payment image.");
+        PaymentImageId = assetId;
+    }
+
+    public void SetClientRequest(Guid? requestId) => ClientRequestId = requestId;
+    public void SetReplyTo(long sequence) => ReplyToSequence = sequence;
+    public void SetDelivery(string status, string? providerId = null)
+    { DeliveryStatus = status; ProviderMessageId = providerId ?? ProviderMessageId; Revision++; Touch(); }
 
     private Message() { }
 

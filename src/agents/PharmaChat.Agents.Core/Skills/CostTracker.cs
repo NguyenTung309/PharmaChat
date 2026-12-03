@@ -1,7 +1,6 @@
-using System.Globalization;
-using Microsoft.Extensions.Caching.Distributed;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using PharmaChat.Infrastructure.Usage;
 
 namespace PharmaChat.Agents.Core.Skills;
 
@@ -9,71 +8,42 @@ public sealed class CostTrackerOptions
 {
     public const string SectionName = "CostTracker";
     public decimal MonthlyCapUsd { get; set; } = 200m;
-    public decimal AlertThreshold { get; set; } = 0.8m;
+    public decimal AlertThreshold { get; set; } = .8m;
     public Dictionary<string, decimal> TenantCaps { get; set; } = new();
+
+    public static CostTrackerOptions FromRuntime(PharmaChat.Infrastructure.Configuration.AiRuntimeConfiguration runtime) => new()
+    {
+        MonthlyCapUsd = runtime.MonthlyCapUsd,
+        AlertThreshold = runtime.AlertThreshold,
+        TenantCaps = runtime.TenantCaps.ToDictionary(p => p.Key, p => p.Value)
+    };
 }
 
-public sealed partial class CostTracker
+public sealed class CostTracker(IUsageBudget budget, IOptions<CostTrackerOptions> options, ILogger<CostTracker> logger)
 {
-    private readonly IDistributedCache _cache;
-    private readonly CostTrackerOptions _options;
-    private readonly ILogger<CostTracker> _logger;
-
-    public CostTracker(IDistributedCache cache, IOptions<CostTrackerOptions> options, ILogger<CostTracker> logger)
-    {
-        _cache = cache;
-        _options = options.Value;
-        _logger = logger;
-    }
+    public Task<UsageMonth> GetMonthAsync(Guid tenantId, CancellationToken ct = default)
+        => budget.GetMonthAsync(tenantId, DateOnly.FromDateTime(DateTime.UtcNow), ct);
 
     public async Task<decimal> GetMonthlyCostAsync(Guid tenantId, CancellationToken ct = default)
-    {
-        var key = BuildKey(tenantId);
-        var raw = await _cache.GetStringAsync(key, ct).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(raw)) return 0m;
-        return decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out var val) ? val : 0m;
-    }
+        => (await GetMonthAsync(tenantId, ct)).SpentUsd;
 
-    public async Task RecordCostAsync(Guid tenantId, decimal costUsd, CancellationToken ct = default)
-    {
-        if (costUsd <= 0) return;
-        var key = BuildKey(tenantId);
-        var raw = await _cache.GetStringAsync(key, ct).ConfigureAwait(false);
-        var current = decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out var val) ? val : 0m;
-        var total = current + costUsd;
-        await _cache.SetStringAsync(key, total.ToString(CultureInfo.InvariantCulture), BuildEntryOptions(), ct).ConfigureAwait(false);
+    public Task<bool> TryReserveAsync(Guid tenantId, string requestId, decimal maximumUsd, CancellationToken ct = default)
+        => budget.TryReserveAsync(tenantId, requestId, DateOnly.FromDateTime(DateTime.UtcNow), maximumUsd, ct);
 
-        var cap = GetCap(tenantId);
-        if (total >= cap)
-            _logger.LogWarning("LLM cost cap reached for tenant {TenantId}: {Cost} >= {Cap}", tenantId, total, cap);
-        else if (total >= cap * _options.AlertThreshold)
-            _logger.LogInformation("LLM cost alert for tenant {TenantId}: {Cost} ({Pct:P0} of {Cap})", tenantId, total, total / cap, cap);
+    public async Task SettleAsync(Guid tenantId, string requestId, decimal actualUsd, bool estimated, CancellationToken ct = default)
+    {
+        await budget.SettleAsync(tenantId, requestId, actualUsd, estimated, ct);
+        var month = await GetMonthAsync(tenantId, ct);
+        if (month.SpentUsd + month.ReservedUsd >= month.CapUsd * options.Value.AlertThreshold)
+            logger.LogWarning("LLM budget alert for tenant {TenantId}: spent={Spent}, reserved={Reserved}, cap={Cap}",
+                tenantId, month.SpentUsd, month.ReservedUsd, month.CapUsd);
     }
 
     public async Task<bool> IsCostCapReachedAsync(Guid tenantId, CancellationToken ct = default)
-    {
-        var cost = await GetMonthlyCostAsync(tenantId, ct).ConfigureAwait(false);
-        return cost >= GetCap(tenantId);
-    }
+        => (await GetMonthAsync(tenantId, ct)).RemainingUsd <= 0;
 
     public async Task<decimal> GetRemainingBudgetAsync(Guid tenantId, CancellationToken ct = default)
-    {
-        var cost = await GetMonthlyCostAsync(tenantId, ct).ConfigureAwait(false);
-        return Math.Max(0m, GetCap(tenantId) - cost);
-    }
+        => (await GetMonthAsync(tenantId, ct)).RemainingUsd;
 
-    public decimal GetCap(Guid tenantId)
-    {
-        if (_options.TenantCaps.TryGetValue(tenantId.ToString(), out var cap)) return cap;
-        return _options.MonthlyCapUsd;
-    }
-
-    private static string BuildKey(Guid tenantId) =>
-        $"cost:{tenantId}:{DateTime.UtcNow:yyyy-MM}";
-
-    private static DistributedCacheEntryOptions BuildEntryOptions() => new()
-    {
-        // ~62 days: survives the current month plus a grace window before expiring
-        AbsoluteExpirationRelativeToNow = TimeSpan.FromDays(62)
-    };
+    public decimal GetCap(Guid tenantId) => options.Value.TenantCaps.GetValueOrDefault(tenantId.ToString(), options.Value.MonthlyCapUsd);
 }

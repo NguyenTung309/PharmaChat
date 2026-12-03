@@ -1,4 +1,4 @@
-# Start ngrok tunnel to the local API and sync Meta:RedirectUri to the public URL.
+﻿# Start ngrok tunnel to the local API and sync Meta:RedirectUri to the public URL.
 # ngrok's free plan assigns a fixed dev domain per account, so the URL survives
 # restarts — unlike cloudflared quick tunnels, which randomize every launch.
 #   .\scripts\tunnel.ps1          - start tunnel, print URL
@@ -72,5 +72,4 @@ if ($Patch) {
 Write-Host ""
 Write-Host "  Set in Facebook > Webhooks:"
 Write-Host "    Callback URL:  $url/api/webhooks/meta"
-Write-Host "    Verify Token:  $((Get-Content (Join-Path $root '.env') |
-        Select-String '^META_WEBHOOK_VERIFY_TOKEN=').Line -replace '^META_WEBHOOK_VERIFY_TOKEN=', '')"
+Write-Host "    Verify Token:  use META_WEBHOOK_VERIFY_TOKEN from the configured .env (hidden)."

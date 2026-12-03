@@ -29,7 +29,7 @@ public sealed class ChatHub : Hub
     public async Task JoinConversation(Guid conversationId)
     {
         var tenantId = GetTenantId();
-        if (tenantId == Guid.Empty) return;
+        if (tenantId == Guid.Empty) throw new HubException("Conversation unavailable");
 
         // Verify the caller has access: the conversation must belong to their tenant.
         // IgnoreQueryFilters + explicit tenant check because the hub's DI scope may
@@ -38,57 +38,18 @@ public sealed class ChatHub : Hub
             .IgnoreQueryFilters()
             .AnyAsync(c => c.Id == conversationId && c.TenantId == tenantId);
 
-        if (!accessible) return;
+        if (!accessible) throw new HubException("Conversation unavailable");
 
         await Groups.AddToGroupAsync(Context.ConnectionId, $"conversation:{conversationId}");
     }
 
     public async Task LeaveConversation(Guid conversationId)
     {
+        var tenantId = GetTenantId();
+        if (tenantId == Guid.Empty || !await _db.Conversations.IgnoreQueryFilters()
+            .AnyAsync(c => c.Id == conversationId && c.TenantId == tenantId))
+            throw new HubException("Conversation unavailable");
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"conversation:{conversationId}");
-    }
-
-    public async Task SendMessage(Guid conversationId, string content)
-    {
-        await Clients.Group($"conversation:{conversationId}").SendAsync("ReceiveMessage", new
-        {
-            conversationId,
-            content,
-            senderType = "user",
-            timestamp = DateTimeOffset.UtcNow
-        });
-    }
-
-    public async Task NotifyNewMessage(Guid conversationId, object message)
-    {
-        await Clients.Group($"conversation:{conversationId}").SendAsync("ReceiveMessage", message);
-    }
-
-    public async Task NotifyTyping(Guid conversationId, string typingUser)
-    {
-        await Clients.Group($"conversation:{conversationId}").SendAsync("TypingIndicator", new
-        {
-            conversationId,
-            typingUser
-        });
-    }
-
-    public async Task NotifyNewConversation(object conversation)
-    {
-        var tenantId = GetTenantId();
-        if (tenantId == Guid.Empty) return;
-        await Clients.Group($"tenant:{tenantId}").SendAsync("NewConversation", conversation);
-    }
-
-    public async Task NotifyMemoryUpdated(Guid conversationId)
-    {
-        var tenantId = GetTenantId();
-        if (tenantId == Guid.Empty) return;
-        await Clients.Group($"tenant:{tenantId}").SendAsync("MemoryUpdated", new
-        {
-            conversationId,
-            timestamp = DateTimeOffset.UtcNow
-        });
     }
 
     private Guid GetTenantId()

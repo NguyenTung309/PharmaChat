@@ -1,0 +1,18 @@
+<Project>
+  <!-- PdfPig runs in a separate process; these entry files share the host's Infrastructure dependencies. -->
+  <PropertyGroup>
+    <NeedsPdfWorker Condition="'$(MSBuildProjectName)' == 'PharmaChat.Api' Or '$(MSBuildProjectName)' == 'PharmaChat.AgentService'">true</NeedsPdfWorker>
+  </PropertyGroup>
+  <Target Name="CopyPdfWorker" AfterTargets="Build" Condition="'$(NeedsPdfWorker)' == 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)src/tools/PharmaChat.DocumentWorker/PharmaChat.DocumentWorker.csproj" Targets="Restore;Build;GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=net8.0" BuildInParallel="false">
+      <Output TaskParameter="TargetOutputs" ItemName="PdfWorkerAssembly" />
+    </MSBuild>
+    <ItemGroup>
+      <PdfWorkerFiles Include="@(PdfWorkerAssembly->'%(RootDir)%(Directory)PharmaChat.DocumentWorker.dll');@(PdfWorkerAssembly->'%(RootDir)%(Directory)PharmaChat.DocumentWorker.deps.json');@(PdfWorkerAssembly->'%(RootDir)%(Directory)PharmaChat.DocumentWorker.runtimeconfig.json')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PdfWorkerFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishPdfWorker" AfterTargets="Publish" DependsOnTargets="CopyPdfWorker" Condition="'$(NeedsPdfWorker)' == 'true'">
+    <Copy SourceFiles="@(PdfWorkerFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

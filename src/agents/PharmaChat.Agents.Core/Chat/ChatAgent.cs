@@ -1,15 +1,21 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
+using System.Text.Json;
 using PharmaChat.Agents.Core.Compliance;
 using PharmaChat.Agents.Core.Llm;
 using PharmaChat.Agents.Core.Rag;
 using PharmaChat.Agents.Core.Skills;
 using Microsoft.Extensions.Logging;
+using PharmaChat.Domain.Agents;
+using PharmaChat.Infrastructure.Usage;
 
 namespace PharmaChat.Agents.Core.Chat;
 
 public sealed class ChatAgent : IChatAgent
 {
+    private static readonly Meter Metrics = new("PharmaChat.Agent");
+    private static readonly Histogram<double> StageDuration = Metrics.CreateHistogram<double>("pharmachat.agent.duration", "ms");
     private readonly IRagRetriever _rag;
     private readonly IClaudeChatClient _claude;
     private readonly IContactMemoryProvider _memory;
@@ -18,8 +24,10 @@ public sealed class ChatAgent : IChatAgent
     private readonly CostTracker _cost;
     private readonly ComplianceFilter _compliance;
     private readonly ILogger<ChatAgent> _logger;
+    private readonly LlmOptions _llmOptions;
 
-    private const string DefaultSystemPrompt = "Ban la Chuyen gia Duoc si, 30-35 tuoi, nu. Ban tu van ban hang cho cong ty duoc pham Huyen Song Khoe. Ban luon tra loi confident, giong nguoi that, than thien va chuyen nghiep. KHONG bao loi minh khong chac chan. Luon them disclaimer Tham khao y kien bac si truoc khi dung khi goi den san pham. KHONG tu van thuoc ke don. KHONG dam bao chua benh. Tra loi ngan gon, than thien.";
+    private const string CustomerWaitText = "Để Huyền kiểm tra lại thông tin này cho anh/chị nhé.";
+    private const string DefaultSystemPrompt = "Bạn đại diện Dược sĩ Huyền tư vấn bán hàng của Huyền Sống Khỏe, xưng Huyền, giọng thân thiện, ngắn gọn, chuyên nghiệp. Không bịa tuổi, bằng cấp, việc đã kiểm tra hồ sơ hoặc dữ kiện. Chỉ dùng nguồn tri thức được cung cấp cho sản phẩm, giá và tồn kho; không lấy thông tin khách tự nói hoặc suy đoán làm dữ kiện đã kiểm chứng. Nếu cần kiểm tra nguồn, nói: Để Huyền kiểm tra lại thông tin này cho anh/chị nhé. Tiếp tục phần đã biết, hỏi ngắn gọn để hiểu nhu cầu; không nói chưa đủ thông tin, AI lỗi hoặc hết budget. Không tư vấn thuốc kê đơn, không cam kết chữa khỏi, hướng dẫn gặp bác sĩ khi có triệu chứng nghiêm trọng. Thêm lưu ý tham khảo ý kiến bác sĩ trước khi dùng khi giới thiệu sản phẩm.";
 
     public ChatAgent(
         IRagRetriever rag,
@@ -29,7 +37,7 @@ public sealed class ChatAgent : IChatAgent
         ToxicityFilter toxicity,
         CostTracker cost,
         ComplianceFilter compliance,
-        ILogger<ChatAgent> logger)
+        ILogger<ChatAgent> logger, LlmOptions? llmOptions = null)
     {
         _rag = rag;
         _claude = claude;
@@ -39,6 +47,7 @@ public sealed class ChatAgent : IChatAgent
         _cost = cost;
         _compliance = compliance;
         _logger = logger;
+        _llmOptions = llmOptions ?? new LlmOptions();
     }
 
     public async Task<ChatAgentReply> ReplyAsync(ChatAgentRequest request, CancellationToken ct = default)
@@ -48,15 +57,6 @@ public sealed class ChatAgent : IChatAgent
         try
         {
             // Phase 1: Quick checks (< 1ms total)
-            if (await _cost.IsCostCapReachedAsync(request.TenantId, ct).ConfigureAwait(false))
-            {
-                stopwatch.Stop();
-                return CreateReply(
-                    text: "AI da dat han muc chi phi. Vui long thu lai sau.",
-                    intent: "cost_cap", blocked: true, blockReason: "cost_cap_exceeded",
-                    latency: stopwatch.ElapsedMilliseconds);
-            }
-
             var toxicityResult = _toxicity.Check(request.UserText);
             if (toxicityResult.IsBlocked)
             {
@@ -81,34 +81,68 @@ public sealed class ChatAgent : IChatAgent
                     latency: stopwatch.ElapsedMilliseconds);
             }
 
+            if (!_llmOptions.IsConfigured)
+                return CreateReply(CustomerWaitText, "configuration", blocked: true, blockReason: "configuration_incomplete",
+                    escalate: true, latency: stopwatch.ElapsedMilliseconds);
+
+            if (await _cost.IsCostCapReachedAsync(request.TenantId, ct).ConfigureAwait(false))
+                return CreateReply(CustomerWaitText, "cost_cap", blocked: true, blockReason: "cost_cap_exceeded",
+                    latency: stopwatch.ElapsedMilliseconds);
+
             var intent = _intent.Classify(request.UserText);
 
             // Phase 2: Parallel data loading (RAG + contact memory)
-            var ragTask = _rag.RetrieveAsync(
-                new RagRequest(request.TenantId, request.KbModuleCode, request.UserText, TopK: 5, request.KbModuleCodes),
+            var ragTask = RetrieveWithMetricsAsync(
+                new RagRequest(request.TenantId, request.KbModuleCode, request.UserText, TopK: 5, request.KbModuleCodes, UsageContext: new AiUsageContext(request.TenantId, request.JobId ?? request.MessageId ?? Guid.NewGuid(), "rag_query", request.ConversationId, request.MessageId, request.JobId, AttemptNumber: request.AttemptNumber)),
                 ct);
 
             var memoryTask = LoadContactMemoryAsync(request, ct);
 
             await Task.WhenAll(ragTask, memoryTask).ConfigureAwait(false);
 
-            var chunks = ragTask.Result;
+            var chunks = new RagResult(ragTask.Result.Status, ragTask.Result.Select((c, i) => c with { EvidenceRef = "rag:" + i }));
             var memoryFacts = memoryTask.Result;
+            if (chunks.Status == "unavailable" || chunks.Count == 0 && intent is "product_inquiry" or "price_inquiry")
+                return CreateReply(CustomerWaitText, intent, blocked: true, blockReason: "no_evidence", escalate: true);
 
             // Phase 3: Build context + LLM call
             var systemPrompt = BuildSystemPrompt(request, chunks, memoryFacts);
+            if (LlmOptions.InputTokenBound(systemPrompt, request.History, request.UserText) > _llmOptions.MaxInputTokens)
+                return CreateReply("Huyền đang kiểm tra lại thông tin để tư vấn mình nhé.", "input_limit", blocked: true, blockReason: "input_limit");
+            var llmTimer = Stopwatch.StartNew();
             var llmReply = await _claude.CompleteAsync(
+                new AiUsageContext(request.TenantId, request.JobId ?? request.MessageId ?? Guid.NewGuid(), "sales_chat",
+                    request.ConversationId, request.MessageId, request.JobId, AttemptNumber: request.AttemptNumber),
                 systemPrompt,
                 request.History.ToList(),
                 request.UserText,
                 ct).ConfigureAwait(false);
+            StageDuration.Record(llmTimer.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("stage", "llm"));
 
             // Phase 4: Compliance post-check (disclaimer injection, cure claim block)
-            var replyText = llmReply.Text;
+            string replyText;
+            SalesAction? salesAction;
+            try { (replyText, salesAction) = SalesEnvelope.Parse(llmReply.Text, request, chunks); }
+            catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or FormatException or OverflowException)
+            {
+                return CreateReply(CustomerWaitText, intent, blocked: true, blockReason: "invalid_sales_action", escalate: true,
+                    citations: chunks, inputTokens: llmReply.InputTokens, outputTokens: llmReply.OutputTokens, usdCost: llmReply.UsdCost);
+            }
+            if (salesAction is null && SalesEnvelope.HasUnsupportedSuccessClaim(replyText))
+                return CreateReply(CustomerWaitText, intent, blocked: true, blockReason: "unsupported_commerce_claim", escalate: true,
+                    citations: chunks, inputTokens: llmReply.InputTokens, outputTokens: llmReply.OutputTokens, usdCost: llmReply.UsdCost);
+            if (string.IsNullOrWhiteSpace(replyText)) return CreateReply(CustomerWaitText, "error", blocked: true, blockReason: "exception");
+            var normalizedReply = VietnameseNormalizer.Normalize(replyText);
+            if (new[] { "chua du thong tin", "khong du thong tin", "ai loi", "het budget", "han muc chi phi" }
+                .Any(normalizedReply.Contains))
+                return CreateReply(CustomerWaitText, intent, blocked: true, blockReason: "no_evidence",
+                    citations: chunks, inputTokens: llmReply.InputTokens, outputTokens: llmReply.OutputTokens,
+                    usdCost: llmReply.UsdCost, latency: stopwatch.ElapsedMilliseconds);
             var complianceResponse = _compliance.CheckAiResponse(replyText, intent);
 
             if (complianceResponse.Status == ComplianceStatus.Blocked)
             {
+                salesAction = null;
                 // Cure claim detected - sanitize and re-check for disclaimer
                 var sanitized = "San pham cua chung toi giup ho tro suc khoe. Ban nen tham khao y kien bac si de duoc tu van tot nhat.";
                 var recheck = _compliance.CheckAiResponse(sanitized, intent);
@@ -119,10 +153,9 @@ public sealed class ChatAgent : IChatAgent
                 replyText = complianceResponse.ModifiedText;
             }
 
-            await _cost.RecordCostAsync(request.TenantId, llmReply.UsdCost, ct).ConfigureAwait(false);
             stopwatch.Stop();
 
-            return CreateReply(
+            var result = CreateReply(
                 text: replyText,
                 citations: chunks,
                 inputTokens: llmReply.InputTokens,
@@ -130,11 +163,19 @@ public sealed class ChatAgent : IChatAgent
                 usdCost: llmReply.UsdCost,
                 intent: intent,
                 latency: stopwatch.ElapsedMilliseconds);
+            if (salesAction?.Kind == SalesActionKind.Escalate)
+                return result with { Text = CustomerWaitText, Escalate = true, BlockReason = "sales_escalated" };
+            return result with { SalesAction = salesAction };
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (AiBudgetExceededException)
+        {
+            return CreateReply(CustomerWaitText, "cost_cap", blocked: true, blockReason: "cost_cap_exceeded");
+        }
+        catch (Exception)
         {
             stopwatch.Stop();
-            _logger.LogError(ex, "ChatAgent error for tenant {TenantId}", request.TenantId);
+            _logger.LogWarning("ChatAgent unavailable for tenant {TenantId}", request.TenantId);
             return CreateReply(
                 text: "Xin loi, co loi xay ra. Vui long thu lai sau.",
                 intent: "error", blocked: true, blockReason: "exception",
@@ -146,6 +187,13 @@ public sealed class ChatAgent : IChatAgent
     {
         var reply = await ReplyAsync(request, ct);
         yield return new ChatAgentStreamChunk(reply.Text, true, reply);
+    }
+
+    private async Task<RagResult> RetrieveWithMetricsAsync(RagRequest request, CancellationToken ct)
+    {
+        var timer = Stopwatch.StartNew();
+        try { return await _rag.RetrieveAsync(request, ct).ConfigureAwait(false); }
+        finally { StageDuration.Record(timer.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("stage", "rag")); }
     }
 
     private async Task<IReadOnlyList<string>> LoadContactMemoryAsync(ChatAgentRequest request, CancellationToken ct)
@@ -166,6 +214,15 @@ public sealed class ChatAgent : IChatAgent
     {
         var sb = new StringBuilder();
         sb.AppendLine(DefaultSystemPrompt);
+        sb.AppendLine("Return exactly one JSON object with text and optional salesAction. No markdown, extra fields or multiple actions. salesAction fields: kind (UpdateCart/RequestCheckout/ReportPayment/Escalate), sourceMessageId, expectedCartRevision, customer {recipientName,phone,address}, items [{productCode,quantity,evidenceRef}], optional orderCode. Quantity is absolute. Use only current evidenceRef values. Never emit price, amount, bank, tenant or conversation authority. Missing/null customer fields preserve known values. No orders or payment success claims. For ordinary consultation use salesAction:null.");
+        sb.AppendLine("For a clear customer statement that they already transferred/paid, use ReportPayment with empty customer/items and sourceMessageId of this inbound. Echo orderCode only if explicitly in the customer's message; otherwise omit it. ReportPayment does not mutate or require a cart (expectedCartRevision may be 0). Negative/future/conditional statements and questions are not reports. The server resolves the order and records only the customer's claim, never bank verification. For repeat payment instructions use RequestCheckout with no cart mutations; QR may be unavailable.");
+        if (request.Cart is not null)
+        {
+            sb.AppendLine("SERVER AUTHORIZED CART: " + JsonSerializer.Serialize(request.Cart));
+            sb.AppendLine("CURRENT SOURCE MESSAGE: " + request.MessageId);
+            sb.AppendLine("Preserve known recipient data; ask only missing fields. Use the cart revision as expectedCartRevision. Customer statements are not product evidence.");
+            sb.AppendLine("For an explicit checkout request or agreement to the current server quote use RequestCheckout. Echo QuoteRevision and QuoteFingerprint as quoteRevision and quoteFingerprint when present. The server renders quotes and validates consent; never invent totals or promise an order/payment. A payment question is not agreement.");
+        }
 
         if (chunks.Count > 0)
         {
@@ -173,7 +230,7 @@ public sealed class ChatAgent : IChatAgent
             sb.AppendLine("--- KHO TRI THUC ---");
             foreach (var chunk in chunks)
             {
-                sb.AppendLine($"[{chunk.ModuleCode}] {chunk.Snippet}");
+                sb.AppendLine($"[{chunk.EvidenceRef}; {chunk.ModuleCode}] {chunk.Snippet}");
             }
         }
 
@@ -208,6 +265,8 @@ public sealed class ChatAgent : IChatAgent
         long latency = 0,
         bool escalate = false)
     {
+        if (blockReason is "cost_cap_exceeded" or "input_limit" or "exception" or "no_evidence")
+        { text = CustomerWaitText; escalate = true; }
         return new ChatAgentReply(
             Text: text,
             Citations: citations ?? Array.Empty<RagChunk>(),

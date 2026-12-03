@@ -2,6 +2,8 @@
 chcp 65001 >nul 2>&1
 title PharmaChat - Stop All Services
 cd /d "%~dp0.."
+set "COMPOSE_ENV_FILES=%CD%\.env"
+if not exist "%COMPOSE_ENV_FILES%" set "COMPOSE_ENV_FILES=%~dp0..\..\..\.env"
 
 echo.
 echo  ============================================

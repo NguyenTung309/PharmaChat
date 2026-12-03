@@ -15,12 +15,9 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="MassTransit.RabbitMQ" Version="9.2.2" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.11" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="8.0.24" />
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="8.0.11" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="8.0.11" />
-    <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="8.0.11" />
     <PackageReference Include="Microsoft.Extensions.Http.Polly" Version="8.0.11" />
     <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.3.0" />
     <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
@@ -36,6 +33,7 @@
 
   <ItemGroup>
     <Protobuf Include="..\..\..\proto\agent.proto" GrpcServices="Client" />
+    <Compile Include="..\..\..\proto\SalesProtoMapping.cs" Link="SalesProtoMapping.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -43,9 +41,5 @@
     <Content Include="..\..\..\deploy\migrations\*.sql" Link="deploy\migrations\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <ItemGroup>
-    <InternalsVisibleTo Include="PharmaChat.IntegrationTests" />
-    <InternalsVisibleTo Include="PharmaChat.Api.Tests" />
-  </ItemGroup>
 
 </Project>

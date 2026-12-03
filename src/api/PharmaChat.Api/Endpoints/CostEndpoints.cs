@@ -8,7 +8,7 @@ public static class CostEndpoints
 {
     public static IEndpointRouteBuilder MapCost(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/admin/costs").WithTags("Costs").RequireAuthorization(new AuthorizeAttribute { Policy = "admin" });
+        var group = app.MapGroup("/api/admin/costs").WithTags("Costs").RequireAuthorization(new AuthorizeAttribute { Policy = "staff" });
 
         group.MapGet("/{tenantId:guid}", GetCostAsync);
 
@@ -25,18 +25,16 @@ public static class CostEndpoints
         if (tenantId != callerTenantId)
             return Results.Forbid();
 
-        var total = await cost.GetMonthlyCostAsync(tenantId);
-        var cap = cost.GetCap(tenantId);
-        var remaining = await cost.GetRemainingBudgetAsync(tenantId);
-        var reached = await cost.IsCostCapReachedAsync(tenantId);
+        var report = await cost.GetMonthAsync(tenantId);
         return Results.Ok(new
         {
             tenantId,
             month = DateTime.UtcNow.ToString("yyyy-MM"),
-            costUsd = total,
-            capUsd = cap,
-            remainingUsd = remaining,
-            isCapReached = reached
+            costUsd = report.SpentUsd,
+            reservedUsd = report.ReservedUsd,
+            capUsd = report.CapUsd,
+            remainingUsd = report.RemainingUsd,
+            isCapReached = report.RemainingUsd <= 0
         });
     }
 }

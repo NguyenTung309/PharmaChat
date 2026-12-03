@@ -27,7 +27,8 @@ public sealed class MetaWebhookQuickReply
 public sealed record MetaWebhookMessage(
     string Mid,
     string? Text,
-    [property: JsonPropertyName("quick_reply")] MetaWebhookQuickReply? QuickReply);
+    [property: JsonPropertyName("quick_reply")] MetaWebhookQuickReply? QuickReply,
+    [property: JsonPropertyName("is_echo")] bool IsEcho = false);
 
-public sealed record MetaWebhookPostback(string Payload);
+public sealed record MetaWebhookPostback(string Payload, string? Mid = null);
 public sealed record MetaFeedEvent(string Item, string Verb, MetaWebhookUser? From, string? Message, string? PostId);

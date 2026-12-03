@@ -1,25 +1,33 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
+using Microsoft.SemanticKernel.Connectors.OpenAI;
 using PharmaChat.Agents.Core.Chat;
+using PharmaChat.Domain.Agents;
+using PharmaChat.Infrastructure.Usage;
 
 namespace PharmaChat.Agents.Core.Llm;
 
 public sealed partial class ClaudeChatClient : IClaudeChatClient
 {
-    private readonly IChatCompletionService _chatCompletion;
+    private readonly IChatCompletionService? _chatCompletion;
     private readonly LlmOptions _options;
     private readonly ILogger<ClaudeChatClient> _logger;
+    private readonly IAiUsageRecorder _usage;
 
-    public ClaudeChatClient(IChatCompletionService chatCompletion, LlmOptions options, ILogger<ClaudeChatClient> logger)
+    public ClaudeChatClient(IChatCompletionService? chatCompletion, LlmOptions options, ILogger<ClaudeChatClient> logger, IAiUsageRecorder usage)
     {
         _chatCompletion = chatCompletion;
         _options = options;
         _logger = logger;
+        _usage = usage;
     }
 
-    public async Task<LlmReply> CompleteAsync(string systemPrompt, IReadOnlyList<ChatTurn> history, string userMessage, CancellationToken ct = default)
+    public async Task<LlmReply> CompleteAsync(AiUsageContext usageContext, string systemPrompt, IReadOnlyList<ChatTurn> history, string userMessage, CancellationToken ct = default)
     {
+        if (!_options.IsConfigured || _chatCompletion is null) throw new InvalidOperationException("LLM configuration incomplete.");
+        if (LlmOptions.InputTokenBound(systemPrompt, history, userMessage) > _options.MaxInputTokens)
+            throw new ArgumentException("LLM input exceeds configured limit.");
         var chatHistory = new ChatHistory(systemPrompt);
 
         foreach (var turn in history)
@@ -30,48 +38,17 @@ public sealed partial class ClaudeChatClient : IClaudeChatClient
 
         chatHistory.AddMessage(AuthorRole.User, userMessage);
 
-        var reply = await _chatCompletion.GetChatMessageContentAsync(chatHistory, cancellationToken: ct);
-
-        var (inputTokens, outputTokens, isEstimated) = ExtractUsage(reply, systemPrompt, userMessage);
-        var costUsd = CalculateCost(inputTokens, outputTokens);
-
-        if (isEstimated)
+        var start = _options.CreateUsageStart(usageContext, "agent");
+        return await AiUsageCall.RunAsync(_usage, start, async token =>
         {
-            _logger.LogWarning(
-                "LLM response for model {Model} carried no usage metadata; token counts are estimated.",
-                _options.Model);
-        }
-
-        return new LlmReply(
-            Text: reply.Content ?? string.Empty,
-            InputTokens: inputTokens,
-            OutputTokens: outputTokens,
-            UsdCost: costUsd,
-            Model: _options.Model,
-            IsEstimated: isEstimated
-        );
-    }
-
-    private static (int InputTokens, int OutputTokens, bool IsEstimated) ExtractUsage(
-        ChatMessageContent reply, string systemPrompt, string userMessage)
-    {
-        if (reply.Metadata is not null
-            && reply.Metadata.TryGetValue("Usage", out var usageObj)
-            && usageObj is OpenAI.Chat.ChatTokenUsage usage)
-        {
-            return (usage.InputTokenCount, usage.OutputTokenCount, false);
-        }
-
-        return (EstimateTokens(systemPrompt + userMessage), EstimateTokens(reply.Content ?? string.Empty), true);
-    }
-
-    private static int EstimateTokens(string text)
-    {
-        return (int)Math.Ceiling(text.Length / 4.0);
-    }
-
-    private decimal CalculateCost(int inputTokens, int outputTokens)
-    {
-        return (inputTokens * _options.InputCostPerToken) + (outputTokens * _options.OutputCostPerToken);
+            var reply = await _chatCompletion.GetChatMessageContentAsync(chatHistory,
+                new OpenAIPromptExecutionSettings { MaxTokens = _options.MaxOutputTokens }, cancellationToken: token);
+            var usage = reply.Metadata?.GetValueOrDefault("Usage") as OpenAI.Chat.ChatTokenUsage;
+            var completion = AiUsageCall.Price(start, usage?.InputTokenCount, usage?.OutputTokenCount,
+                usage?.InputTokenDetails?.CachedTokenCount, (reply.InnerContent as OpenAI.Chat.ChatCompletion)?.Id);
+            if (completion.CostQuality == "unknown") _logger.LogWarning("LLM usage unavailable for model {Model}", _options.Model);
+            return (new LlmReply(reply.Content ?? "", (int)(completion.InputTokens ?? 0), (int)(completion.OutputTokens ?? 0),
+                completion.CalculatedUsd ?? 0, _options.Model, completion.CostQuality != "usage_priced"), completion);
+        }, ct);
     }
 }

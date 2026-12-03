@@ -1,8 +1,8 @@
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
 WORKDIR /src
+COPY Directory.Build.props Directory.Build.targets /
 
 COPY src/shared/PharmaChat.Domain/PharmaChat.Domain.csproj shared/PharmaChat.Domain/
-COPY src/shared/PharmaChat.Application/PharmaChat.Application.csproj shared/PharmaChat.Application/
 COPY src/shared/PharmaChat.Infrastructure/PharmaChat.Infrastructure.csproj shared/PharmaChat.Infrastructure/
 COPY src/agents/PharmaChat.Agents.Core/PharmaChat.Agents.Core.csproj agents/PharmaChat.Agents.Core/
 COPY src/agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj agents/PharmaChat.AgentService/
@@ -12,8 +12,8 @@ RUN dotnet restore agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj
 COPY src/shared/ shared/
 COPY src/api/ api/
 COPY src/agents/ agents/
-COPY proto/ proto/
-RUN mkdir -p /proto && cp /src/proto/agent.proto /proto/agent.proto
+COPY src/tools/ tools/
+COPY proto/ /proto/
 
 RUN dotnet publish agents/PharmaChat.AgentService/PharmaChat.AgentService.csproj -c Release -o /app/publish
 

@@ -15,29 +15,30 @@ public static class AuthEndpoints
             .WithSummary("Dang nhap voi email/mat khau");
 
         group.MapPost("/register", RegisterAsync)
-            .RequireAuthorization("admin")
-            .WithSummary("Dang ky tai khoan moi (admin only)");
+            .RequireAuthorization("staff")
+            .WithSummary("Dang ky tai khoan moi (Admin/Sale)");
 
         group.MapPost("/refresh", RefreshAsync)
             .AllowAnonymous()
             .WithSummary("Lam moi access token");
 
         group.MapPost("/logout", LogoutAsync)
-            .RequireAuthorization()
+            .RequireAuthorization("authenticated")
             .WithSummary("Dang xuat, revoke refresh token");
 
         group.MapGet("/me", GetMeAsync)
-            .RequireAuthorization()
+            .RequireAuthorization("authenticated")
             .WithSummary("Lay thong tin nguoi dung hien tai");
 
         group.MapGet("/users", ListUsersAsync)
-            .RequireAuthorization("admin")
-            .WithSummary("Danh sach nguoi dung (admin only)");
+            .RequireAuthorization("staff")
+            .WithSummary("Danh sach nguoi dung (Admin/Sale)");
 
         group.MapPut("/users/{id:guid}/toggle", ToggleUserAsync)
-            .RequireAuthorization("admin")
-            .WithSummary("Khoa/mo khoa tai khoan (admin only)");
+            .RequireAuthorization("staff")
+            .WithSummary("Khoa/mo khoa tai khoan (Admin/Sale)");
 
+        group.MapPost("/change-password", ChangePasswordAsync).RequireAuthorization("authenticated");
         return app;
     }
 
@@ -54,41 +55,23 @@ public static class AuthEndpoints
         if (result.Value is null)
             return Results.BadRequest(new { error = "Login failed" });
 
-        var accessToken = tokenService.GenerateAccessToken(
-            result.Value.UserId,
-            result.Value.TenantId,
-            result.Value.Email,
-            result.Value.Role);
-
         // Generate + persist refresh token
         var refreshTokenRaw = tokenService.GenerateRefreshToken();
         var refreshTokenHash = tokenService.HashToken(refreshTokenRaw);
         await authService.CreateRefreshTokenAsync(result.Value.UserId, refreshTokenHash);
 
-        return Results.Ok(new
-        {
-            accessToken,
-            refreshToken = refreshTokenRaw,
-            user = new
-            {
-                id = result.Value.UserId,
-                email = result.Value.Email,
-                displayName = result.Value.DisplayName,
-                tenantId = result.Value.TenantId,
-                role = result.Value.Role
-            }
-        });
+        return Results.Ok(CreateSessionResponse(result.Value, refreshTokenRaw, tokenService));
     }
 
     private static async Task<IResult> RegisterAsync(
         [FromBody] RegisterRequest request,
-        [FromServices] AuthService authService)
+        [FromServices] AuthService authService, ClaimsPrincipal user)
     {
         var result = await authService.RegisterAsync(
             request.Email,
             request.Password,
             request.DisplayName,
-            request.TenantSlug);
+            Guid.Parse(user.FindFirst("tenant_id")!.Value));
 
         if (result.IsError)
             return Results.BadRequest(new { error = result.Error });
@@ -102,25 +85,14 @@ public static class AuthEndpoints
         [FromServices] TokenService tokenService)
     {
         var tokenHash = tokenService.HashToken(request.RefreshToken);
-        var validateResult = await authService.ValidateRefreshTokenAsync(tokenHash);
-
-        if (validateResult.IsError)
-            return Results.BadRequest(new { error = validateResult.Error });
-
-        // Revoke old refresh token
         var newRefreshTokenRaw = tokenService.GenerateRefreshToken();
         var newRefreshTokenHash = tokenService.HashToken(newRefreshTokenRaw);
-        await authService.RevokeRefreshTokenAsync(tokenHash, newRefreshTokenHash);
-
-        // Create new refresh token
-        var userId = validateResult.Value!.UserId;
-        var user = await authService.GetUserByIdAsync(userId);
-        if (user is null)
-            return Results.BadRequest(new { error = "User not found" });
-
-        var role = await authService.GetUserRoleAsync(userId);
-        var newAccessToken = tokenService.GenerateAccessToken(userId, user.TenantId, user.Email, role);
-        await authService.CreateRefreshTokenAsync(userId, newRefreshTokenHash);
+        var rotation = await authService.RotateRefreshTokenAsync(tokenHash, newRefreshTokenHash);
+        if (rotation.IsError) return Results.BadRequest(new { error = rotation.Error });
+        var user = rotation.Value!;
+        var role = await authService.GetUserRoleAsync(user.Id);
+        var newAccessToken = tokenService.GenerateAccessToken(user.Id, user.TenantId, user.Email, role,
+            user.MustChangePassword, user.SecurityStamp);
 
         return Results.Ok(new
         {
@@ -128,6 +100,28 @@ public static class AuthEndpoints
             refreshToken = newRefreshTokenRaw
         });
     }
+
+    private static async Task<IResult> ChangePasswordAsync(ChangePasswordRequest request, ClaimsPrincipal user,
+        AuthService authService, TokenService tokenService)
+    {
+        var refresh = tokenService.GenerateRefreshToken();
+        var result = await authService.ChangePasswordAsync(
+            Guid.Parse(user.FindFirst(ClaimTypes.NameIdentifier)!.Value), request.CurrentPassword,
+            request.NewPassword, tokenService.HashToken(refresh));
+        return result.IsError ? Results.BadRequest(new { error = result.Error })
+            : Results.Ok(CreateSessionResponse(result.Value!, refresh, tokenService));
+    }
+
+    private static object CreateSessionResponse(LoginResult user, string refreshToken, TokenService tokens) => new
+    {
+        accessToken = tokens.GenerateAccessToken(user.UserId, user.TenantId, user.Email, user.Role,
+            user.MustChangePassword, user.SecurityStamp),
+        refreshToken,
+        user = new
+        {
+            id = user.UserId, user.Email, user.DisplayName, user.TenantId, user.Role, user.MustChangePassword
+        }
+    };
 
     private static async Task<IResult> LogoutAsync(
         [FromBody] LogoutRequest request,
@@ -156,7 +150,8 @@ public static class AuthEndpoints
             id = userId,
             email,
             tenantId,
-            role
+            role,
+            mustChangePassword = user.HasClaim("password_change_required", "true")
         });
     }
 
@@ -183,6 +178,7 @@ public static class AuthEndpoints
 }
 
 public record LoginRequest(string Email, string Password);
-public record RegisterRequest(string Email, string Password, string DisplayName, string TenantSlug);
+public record RegisterRequest(string Email, string Password, string DisplayName);
 public record RefreshRequest(string RefreshToken);
 public record LogoutRequest(string RefreshToken);
+public record ChangePasswordRequest(string CurrentPassword, string NewPassword);

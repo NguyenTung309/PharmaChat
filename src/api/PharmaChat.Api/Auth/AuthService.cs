@@ -33,13 +33,15 @@ public sealed class AuthService
         if (!VerifyPassword(password, user.PasswordHash))
             return Result<LoginResult>.Fail("Email hoac mat khau khong dung");
 
-        if (!user.IsActive)
+        if (!user.IsActive || !await _db.Tenants.IgnoreQueryFilters().AnyAsync(t => t.Id == user.TenantId && t.IsActive))
             return Result<LoginResult>.Fail("Tai khoan da bi khoa");
 
         // Auto-upgrade legacy SHA256 hash to PBKDF2
         if (!user.PasswordHash.StartsWith(HashPrefix, StringComparison.Ordinal))
         {
+            var mustChangePassword = user.MustChangePassword;
             user.SetPassword(HashPassword(password));
+            if (mustChangePassword) user.RequirePasswordChange();
             await _db.SaveChangesAsync();
         }
 
@@ -58,14 +60,12 @@ public sealed class AuthService
             user.TenantId,
             user.Email,
             user.DisplayName,
-            role));
+            role, user.MustChangePassword, user.SecurityStamp));
     }
 
-    public async Task<Result<Guid>> RegisterAsync(string email, string password, string displayName, string tenantSlug)
+    public async Task<Result<Guid>> RegisterAsync(string email, string password, string displayName, Guid tenantId)
     {
-        // Register is cross-tenant: caller provides the slug, we look it up regardless of JWT.
-        var tenant = await _db.Tenants.IgnoreQueryFilters()
-            .FirstOrDefaultAsync(t => t.Slug == tenantSlug);
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(t => t.Id == tenantId && t.IsActive);
 
         if (tenant is null)
             return Result<Guid>.Fail("Tenant khong ton tai");
@@ -113,7 +113,73 @@ public sealed class AuthService
         if (refreshToken is null || !refreshToken.IsActive)
             return Result<RefreshToken>.Fail("Invalid refresh token");
 
+        var user = await _db.Users.IgnoreQueryFilters().FirstOrDefaultAsync(u => u.Id == refreshToken.UserId);
+        if (user is null || !user.IsActive ||
+            !await _db.Tenants.IgnoreQueryFilters().AnyAsync(t => t.Id == user.TenantId && t.IsActive))
+            return Result<RefreshToken>.Fail("Invalid refresh token");
+
         return Result<RefreshToken>.Ok(refreshToken);
+    }
+
+    public async Task<Result<User>> RotateRefreshTokenAsync(string tokenHash, string replacementHash)
+        => await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            _db.ChangeTracker.Clear();
+            return await RotateRefreshTokenCoreAsync(tokenHash, replacementHash);
+        });
+
+    private async Task<Result<User>> RotateRefreshTokenCoreAsync(string tokenHash, string replacementHash)
+    {
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+        // Lock the token before validation so concurrent refreshes cannot both rotate it.
+        if (_db.Database.IsRelational())
+            await _db.RefreshTokens.FromSqlInterpolated(
+                $"SELECT * FROM refresh_tokens WITH (UPDLOCK, HOLDLOCK) WHERE token_hash = {tokenHash}").LoadAsync();
+
+        var result = await ValidateRefreshTokenAsync(tokenHash);
+        if (result.IsError) return Result<User>.Fail(result.Error!);
+        var user = (await GetUserByIdAsync(result.Value!.UserId))!;
+        result.Value.Revoke(replacementHash);
+        _db.RefreshTokens.Add(RefreshToken.Create(user.Id, replacementHash, DateTimeOffset.UtcNow.AddDays(30)));
+        await _db.SaveChangesAsync();
+        if (transaction is not null) await transaction.CommitAsync();
+        return Result<User>.Ok(user);
+    }
+
+    public async Task<Result<LoginResult>> ChangePasswordAsync(Guid userId, string currentPassword,
+        string newPassword, string replacementRefreshHash)
+        => await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            _db.ChangeTracker.Clear();
+            return await ChangePasswordCoreAsync(userId, currentPassword, newPassword, replacementRefreshHash);
+        });
+
+    private async Task<Result<LoginResult>> ChangePasswordCoreAsync(Guid userId, string currentPassword,
+        string newPassword, string replacementRefreshHash)
+    {
+        if (string.IsNullOrEmpty(currentPassword) || string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < 12 || newPassword.Length > 128 ||
+            newPassword == currentPassword)
+            return Result<LoginResult>.Fail("Mật khẩu mới cần từ 12 đến 128 ký tự và khác mật khẩu hiện tại.");
+
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+        if (_db.Database.IsRelational())
+            await _db.Users.FromSqlInterpolated($"SELECT * FROM users WITH (UPDLOCK, HOLDLOCK) WHERE id = {userId}").LoadAsync();
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Id == userId && u.IsActive);
+        if (user is null || !VerifyPassword(currentPassword, user.PasswordHash) ||
+            !await _db.Tenants.AnyAsync(t => t.Id == user.TenantId && t.IsActive))
+            return Result<LoginResult>.Fail("Mật khẩu hiện tại không đúng hoặc tài khoản không khả dụng.");
+
+        user.SetPassword(HashPassword(newPassword));
+        var tokens = await _db.RefreshTokens.Where(t => t.UserId == userId && t.RevokedAt == null).ToListAsync();
+        foreach (var token in tokens) token.Revoke();
+        _db.RefreshTokens.Add(RefreshToken.Create(userId, replacementRefreshHash, DateTimeOffset.UtcNow.AddDays(30)));
+        await _db.SaveChangesAsync();
+        var role = await GetUserRoleAsync(userId);
+        if (transaction is not null) await transaction.CommitAsync();
+        return Result<LoginResult>.Ok(new(user.Id, user.TenantId, user.Email, user.DisplayName, role,
+            user.MustChangePassword, user.SecurityStamp));
     }
 
     public async Task RevokeRefreshTokenAsync(string tokenHash, string? replacedByTokenHash = null)
@@ -205,7 +271,8 @@ public sealed class AuthService
     }
 }
 
-public record LoginResult(Guid UserId, Guid TenantId, string Email, string DisplayName, string Role);
+public record LoginResult(Guid UserId, Guid TenantId, string Email, string DisplayName, string Role,
+    bool MustChangePassword = false, string? SecurityStamp = null);
 public record UserListItem(Guid Id, string DisplayName, string Email, bool IsActive, DateTimeOffset CreatedAt);
 
 public class Result<T>

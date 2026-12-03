@@ -1,10 +1,11 @@
 using PharmaChat.Agents.Core.Chat;
+using PharmaChat.Domain.Agents;
 
 namespace PharmaChat.Agents.Core.Llm;
 
 public interface IClaudeChatClient
 {
-    Task<LlmReply> CompleteAsync(string systemPrompt, IReadOnlyList<ChatTurn> history, string userMessage, CancellationToken ct = default);
+    Task<LlmReply> CompleteAsync(AiUsageContext usageContext, string systemPrompt, IReadOnlyList<ChatTurn> history, string userMessage, CancellationToken ct = default);
 }
 
 public sealed record LlmReply(

@@ -1,0 +1,13 @@
+.git
+.worktrees
+.env
+.superpowers
+tests
+docs
+**/node_modules
+**/bin
+**/obj
+**/dist
+**/.vite
+**/TestResults
+**/*.log

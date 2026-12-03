@@ -1,9 +1,13 @@
+using PharmaChat.Infrastructure.Usage;
+using PharmaChat.Infrastructure.Configuration;
+using Microsoft.Extensions.Options;
 
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.SemanticKernel;
+using Microsoft.SemanticKernel.ChatCompletion;
 using PharmaChat.Agents.Core.Chat;
 using PharmaChat.Agents.Core.Compliance;
 using PharmaChat.Agents.Core.Llm;
@@ -15,6 +19,7 @@ using PharmaChat.Infrastructure.Rag;
 using Polly;
 
 // Load environment variables from .env file
+if (Environment.GetEnvironmentVariable("PHARMACHAT_SKIP_DOTENV") != "1")
 try
 {
     // Search for .env in current directory and parent directories
@@ -56,39 +61,19 @@ catch (Exception ex)
     Console.WriteLine($"[Agent] Warning: Failed to load .env file: {ex.Message}");
 }
 
-// Map unified LLM_API_KEY to all configuration keys
-// Use array of tuples to avoid duplicate dictionary keys
-var envVarMappings = new (string EnvKey, string ConfigKey)[]
-{
-    ("LLM_API_KEY", "Llm__ApiKey"),
-    ("LLM_BASE_URL", "Llm__BaseUrl"),
-    ("LLM_MODEL", "Llm__Model"),
-    ("LLM_API_KEY", "Embedding__ApiKey"),
-    ("LLM_BASE_URL", "Embedding__BaseUrl"),
-    ("LLM_MODEL", "Embedding__Model"),
-    ("LLM_API_KEY", "Agent__ApiKey"),
-};
-foreach (var (envKey, configKey) in envVarMappings)
-{
-    var envValue = Environment.GetEnvironmentVariable(envKey);
-    if (!string.IsNullOrEmpty(envValue))
-    {
-        Environment.SetEnvironmentVariable(configKey, envValue);
-    }
-}
-Console.WriteLine($"[Agent] LLM config: Model={(Environment.GetEnvironmentVariable("LLM_MODEL") ?? "(empty)")}, ApiKey={(Environment.GetEnvironmentVariable("LLM_API_KEY") is { Length: > 0 } s ? $"set ({s.Length} chars)" : "(empty)")}, BaseUrl={(Environment.GetEnvironmentVariable("LLM_BASE_URL") ?? "(empty)")}");
+AiRuntimeOptionsResolver.ApplyEnvironmentAliases();
+if (Environment.GetEnvironmentVariable("Agent__ApiKey") is null && Environment.GetEnvironmentVariable("AGENT_API_KEY") is { } agentKey)
+    Environment.SetEnvironmentVariable("Agent__ApiKey", agentKey);
 
 var builder = WebApplication.CreateBuilder(args);
+var runtime = AiRuntimeOptionsResolver.Resolve(builder.Configuration);
+builder.Services.AddSingleton(runtime);
 
 // gRPC with API key interceptor
 builder.Services.AddGrpc(o => o.Interceptors.Add<ApiKeyInterceptor>());
 
 // Embedding Settings
-builder.Services.Configure<EmbeddingOptions>(builder.Configuration.GetSection(EmbeddingOptions.SectionName));
-var embeddingOptions = builder.Configuration.GetSection(EmbeddingOptions.SectionName).Get<EmbeddingOptions>() ?? new EmbeddingOptions();
-if (string.IsNullOrWhiteSpace(embeddingOptions.BaseUrl))
-    embeddingOptions.OpenAiBaseUrlFallback = builder.Configuration["OpenAI:BaseUrl"];
-builder.Services.AddSingleton(embeddingOptions);
+builder.Services.AddSingleton(EmbeddingOptions.FromRuntime(runtime));
 
 // Memory Cache for embeddings
 builder.Services.AddSingleton<IMemoryCache>(new MemoryCache(new MemoryCacheOptions { SizeLimit = 2048 }));
@@ -104,32 +89,39 @@ builder.Services.AddHttpClient("qdrant", client =>
     .WaitAndRetryAsync(retryCount: 3, sleepDurationProvider: attempt => TimeSpan.FromMilliseconds(200 * Math.Pow(2, attempt))));
 
 // RAG - Embedding provider (cached)
-builder.Services.AddSingleton<OpenAiEmbeddingProvider>();
+builder.Services.AddSingleton(sp => new ConfiguredEmbeddingProvider(sp.GetRequiredService<AiRuntimeConfiguration>(),sp.GetRequiredService<IAiUsageRecorder>(),"agent"));
+builder.Services.AddSingleton(sp => new SqlEmbeddingGenerationStore(builder.Configuration.GetConnectionString("SqlServer")!));
+builder.Services.AddSingleton<IActiveKbVersionResolver>(sp => sp.GetRequiredService<SqlEmbeddingGenerationStore>());
 builder.Services.AddSingleton<IEmbeddingProvider>(sp =>
     new CachedEmbeddingProvider(
-        sp.GetRequiredService<OpenAiEmbeddingProvider>(),
+        sp.GetRequiredService<ConfiguredEmbeddingProvider>(),
         sp.GetRequiredService<IMemoryCache>(),
         sp.GetRequiredService<ILogger<CachedEmbeddingProvider>>()));
 
 // RAG - Vector store + retriever
+builder.Services.AddSingleton<IAiProviderTester>(sp => sp.GetRequiredService<AiProviderTester>());
 builder.Services.AddSingleton<IVectorStore, QdrantVectorStore>();
+builder.Services.AddSingleton(sp => new AiProviderTester(sp.GetRequiredService<AiRuntimeConfiguration>(),sp.GetRequiredService<IEmbeddingProvider>(),
+    sp.GetRequiredService<IAiUsageRecorder>(),builder.Configuration.GetConnectionString("SqlServer")!,"agent"));
 builder.Services.AddSingleton<IRagRetriever, RagRetriever>();
 
-// Contact memory (direct Qdrant, no Redis cache in AgentService)
+// Contact memory from Qdrant.
 builder.Services.AddSingleton<QdrantContactMemoryProvider>();
 builder.Services.AddSingleton<IContactMemoryProvider>(sp => sp.GetRequiredService<QdrantContactMemoryProvider>());
 
-builder.Services.Configure<CostTrackerOptions>(builder.Configuration.GetSection(CostTrackerOptions.SectionName));
+builder.Services.AddSingleton<IOptions<CostTrackerOptions>>(Options.Create(CostTrackerOptions.FromRuntime(runtime)));
 
-// IDistributedCache (Redis in prod, memory in Test)
-if (builder.Environment.EnvironmentName == "Test")
-    builder.Services.AddDistributedMemoryCache();
-else
-    builder.Services.AddStackExchangeRedisCache(o =>
-    {
-        o.Configuration = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379";
-        o.InstanceName = "pharmachat_";
-    });
+builder.Services.AddSingleton<SqlUsageBudget>(sp =>
+{
+    var options = sp.GetRequiredService<IOptions<CostTrackerOptions>>().Value;
+    return new SqlUsageBudget(builder.Configuration.GetConnectionString("SqlServer")
+        ?? throw new InvalidOperationException("SQL connection is required for usage budgets."), options.MonthlyCapUsd, options.TenantCaps);
+});
+builder.Services.AddSingleton<IUsageBudget>(sp => sp.GetRequiredService<SqlUsageBudget>());
+builder.Services.AddSingleton<IAiUsageRecorder>(sp => new SqlAiUsageRecorder(
+    builder.Configuration.GetConnectionString("SqlServer")!, sp.GetRequiredService<SqlUsageBudget>(),
+    sp.GetRequiredService<ILogger<SqlAiUsageRecorder>>(),
+    sp.GetRequiredService<IOptions<CostTrackerOptions>>().Value.AlertThreshold));
 
 // Agent skills
 builder.Services.AddSingleton<IntentClassifier>();
@@ -137,25 +129,24 @@ builder.Services.AddSingleton<ToxicityFilter>();
 builder.Services.AddSingleton<CostTracker>();
 builder.Services.AddSingleton<ComplianceFilter>();
 
-// LLM options (Vilao OpenAI-compatible gateway)
-var llmOptions = builder.Configuration.GetSection(LlmOptions.SectionName).Get<LlmOptions>() ?? new LlmOptions();
+var llmOptions = LlmOptions.FromRuntime(runtime);
 builder.Services.AddSingleton(llmOptions);
 
-if (string.IsNullOrWhiteSpace(llmOptions.ApiKey))
+if (llmOptions.IsConfigured)
 {
-    throw new InvalidOperationException(
-        "Llm:ApiKey is not configured. Set it in appsettings.json or the Llm__ApiKey environment variable.");
+    builder.Services.AddOpenAIChatCompletion(
+        llmOptions.Model, new OpenAI.OpenAIClient(new System.ClientModel.ApiKeyCredential(llmOptions.ApiKey),
+            new OpenAI.OpenAIClientOptions
+            {
+                Endpoint = new Uri(llmOptions.BaseUrl),
+                RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0)
+            }));
 }
 
-#pragma warning disable SKEXP0010 // custom OpenAI-compatible endpoint overload is experimental
-builder.Services.AddOpenAIChatCompletion(
-    modelId: llmOptions.Model,
-    endpoint: new Uri(llmOptions.BaseUrl),
-    apiKey: llmOptions.ApiKey);
-#pragma warning restore SKEXP0010
-
 // Claude LLM client
-builder.Services.AddSingleton<IClaudeChatClient, ClaudeChatClient>();
+builder.Services.AddSingleton<IClaudeChatClient>(sp => new ClaudeChatClient(
+    llmOptions.IsConfigured ? sp.GetRequiredService<IChatCompletionService>() : null,
+    llmOptions, sp.GetRequiredService<ILogger<ClaudeChatClient>>(), sp.GetRequiredService<IAiUsageRecorder>()));
 
 // ChatAgent (fully-qualified: gRPC codegen also emits a PharmaChat.AgentService.ChatAgent)
 builder.Services.AddSingleton<IChatAgent, PharmaChat.Agents.Core.Chat.ChatAgent>();
@@ -164,22 +155,11 @@ var app = builder.Build();
 
 // Fail fast if the agent graph cannot be constructed (missing config/DI registration)
 _ = app.Services.GetRequiredService<IChatAgent>();
+if (app.Environment.EnvironmentName != "Test")
+    await app.Services.GetRequiredService<SqlUsageBudget>()
+        .ReconcileCurrentMonthAsync(DateOnly.FromDateTime(DateTime.UtcNow));
 
 app.MapGrpcService<ChatAgentGrpcService>();
-
-// Ensure Qdrant collections exist before serving traffic
-try
-{
-    var vectorStore = app.Services.GetRequiredService<IVectorStore>();
-    var embedder = app.Services.GetRequiredService<IEmbeddingProvider>();
-    await vectorStore.EnsureCollectionAsync("kb_versions", embedder.Dimension);
-    await vectorStore.EnsureCollectionAsync("contact_memories", embedder.Dimension);
-    Console.WriteLine("[Agent] Qdrant collections ensured.");
-}
-catch (Exception ex)
-{
-    Console.WriteLine($"[Agent] Qdrant collection ensure failed (will retry on first upsert): {ex.Message}");
-}
 
 app.MapGet("/", () => "PharmaChat AgentService gRPC. Use a gRPC client to connect.");
 

@@ -10,6 +10,22 @@ public sealed class Conversation : BaseEntity, ITenantOwned
     public string ExternalThreadId { get; private set; } = string.Empty;
     public string Status { get; private set; } = "open";
     public DateTimeOffset? LastMessageAt { get; private set; }
+    public string? PageId { get; private set; }
+    public string? RecipientPsid { get; private set; }
+    public long Revision { get; private set; }
+    public string ReplyMode { get; private set; } = "ai";
+    public long ModeRevision { get; private set; }
+    public Guid? ModeChangedBy { get; private set; }
+    public DateTimeOffset? ModeChangedAt { get; private set; }
+
+    public void ChangeMode(string mode, Guid actor, DateTimeOffset now)
+    {
+        if (mode is not ("ai" or "human")) throw new ArgumentException("Invalid mode.");
+        ReplyMode = mode; ModeRevision++; ModeChangedBy = actor; ModeChangedAt = now; AdvanceRevision();
+    }
+
+    public void SetMessengerIdentity(string pageId, string psid) { PageId = pageId; RecipientPsid = psid; }
+    public void AdvanceRevision() { Revision++; Touch(); }
 
     private Conversation() { }
 

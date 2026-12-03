@@ -1,24 +1,28 @@
+﻿using System.Text.Json;
+using PharmaChat.Api.Services.Jobs;
+using PharmaChat.Domain.Conversations;
+using PharmaChat.Domain.Jobs;
+
 namespace PharmaChat.Api.Services;
 
-public sealed class OutboundPublisher
+public sealed class OutboundPublisher(SqlJobStore jobs)
 {
-    private readonly MetaService _meta;
-    private readonly ILogger<OutboundPublisher> _logger;
-
-    // MassTransit is disabled (v8+ needs a license — see Program.cs), so IPublishEndpoint
-    // is not registered. Publishing into a queue that does not exist would silently drop
-    // every outbound message, so send straight to the Graph API instead. The signature
-    // stays identical to the queued path, which makes re-enabling MassTransit later a
-    // constructor change only.
-    public OutboundPublisher(MetaService meta, ILogger<OutboundPublisher> logger)
+    // Save the message first for its SQL sequence; commit the job in the same transaction.
+    public BackgroundJob Enqueue(Conversation conversation, Message message, BackgroundJob? dependsOn = null)
     {
-        _meta = meta;
-        _logger = logger;
-    }
-
-    public async Task SendAsync(OutboundMessage message, CancellationToken ct = default)
-    {
-        await _meta.SendMessageAsync(message.PageAccessToken, message.RecipientPsid, message.Text, ct);
-        _logger.LogDebug("Sent outbound message to {Recipient}", message.RecipientPsid);
+        if (message.ConversationId != conversation.Id || message.TenantId != conversation.TenantId || message.Sequence <= 0 ||
+            message.ContentType is not ("text" or "image") || (message.ContentType == "image") != (dependsOn is not null) ||
+            (dependsOn is not null && (dependsOn.Kind != "meta_send" || dependsOn.TenantId != conversation.TenantId ||
+                dependsOn.ConversationId != conversation.Id || dependsOn.Sequence >= message.Sequence || dependsOn.DependsOnJobId is not null)))
+            throw new ArgumentException("Invalid outbound dependency.");
+        var job = jobs.Enqueue(conversation.TenantId, "meta_send", message.Id.ToString(),
+            JsonSerializer.Serialize(new OutboundMessage(message.Id, conversation.ModeRevision)));
+        if (job.MessageId.HasValue && (job.MessageId != message.Id || job.ConversationId != conversation.Id ||
+            job.Sequence != message.Sequence || job.DependsOnJobId != dependsOn?.Id)) throw new ArgumentException("Outbound identity already assigned.");
+        if (job.MessageId.HasValue) return job;
+        message.SetDelivery("queued");
+        job.ConversationId = conversation.Id; job.MessageId = message.Id; job.Sequence = message.Sequence; job.DependsOnJobId = dependsOn?.Id;
+        job.MaxAttempts = 6;
+        return job;
     }
 }

@@ -13,6 +13,7 @@ public sealed class User : BaseEntity, ITenantOwned
     public int AccessFailedCount { get; private set; }
     public DateTimeOffset? LockoutEnd { get; private set; }
     public bool IsActive { get; private set; } = true;
+    public bool MustChangePassword { get; private set; }
     public DateTimeOffset? LastLoginAt { get; private set; }
 
     private User() { }
@@ -36,6 +37,13 @@ public sealed class User : BaseEntity, ITenantOwned
     {
         PasswordHash = passwordHash;
         SecurityStamp = Guid.NewGuid().ToString();
+        MustChangePassword = false;
+        Touch();
+    }
+
+    public void RequirePasswordChange()
+    {
+        MustChangePassword = true;
         Touch();
     }
 

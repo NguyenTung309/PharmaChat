@@ -12,14 +12,23 @@ public sealed class SeedDataService
 {
     private readonly AppDbContext _db;
     private readonly ILogger<SeedDataService> _logger;
+    private readonly IConfiguration _configuration;
 
-    public SeedDataService(AppDbContext db, ILogger<SeedDataService> logger)
+    public SeedDataService(AppDbContext db, ILogger<SeedDataService> logger, IConfiguration configuration)
     {
         _db = db;
         _logger = logger;
+        _configuration = configuration;
     }
 
     public async Task SeedAsync(CancellationToken ct = default)
+        => await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            _db.ChangeTracker.Clear();
+            await SeedCoreAsync(ct);
+        });
+
+    private async Task SeedCoreAsync(CancellationToken ct)
     {
         if (await _db.Tenants.AnyAsync(ct))
         {
@@ -28,6 +37,14 @@ public sealed class SeedDataService
         }
 
         _logger.LogInformation("Seeding database...");
+
+        var initialPassword = _configuration["Seed:AdminPassword"];
+        if (string.IsNullOrWhiteSpace(initialPassword) || initialPassword.Length < 12 ||
+            initialPassword.StartsWith("__", StringComparison.Ordinal) || initialPassword.Contains("YOUR_", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Set Seed:AdminPassword to a non-placeholder password of at least 12 characters before first startup.");
+
+        await using var transaction = _db.Database.IsRelational()
+            ? await _db.Database.BeginTransactionAsync(ct) : null;
 
         // 1. Tenant
         var tenant = Tenant.Create(Guid.Parse("a1b2c3d4-e5f6-7890-abcd-ef1234567890"), "huyen-song-khoe", "Huyen Song Khoe", "pro");
@@ -42,8 +59,9 @@ public sealed class SeedDataService
         await _db.SaveChangesAsync(ct);
 
         // 3. Admin user (PBKDF2 — see AuthService.HashPassword; SHA256 kept for legacy verification)
-        var adminHash = CreateAdminHash("admin123");
+        var adminHash = CreateAdminHash(initialPassword);
         var adminUser = User.Create(tenant.Id, "Admin PharmaChat", "admin@huyensongkhoe.com", adminHash);
+        adminUser.RequirePasswordChange();
         _db.Users.Add(adminUser);
         await _db.SaveChangesAsync(ct);
 
@@ -106,6 +124,8 @@ public sealed class SeedDataService
         sanPhamVersion.Deploy();
         _db.KbVersions.Add(sanPhamVersion);
         await _db.SaveChangesAsync(ct);
+        sanPhamModule.ActivateVersion(sanPhamVersion.Id);
+        await _db.SaveChangesAsync(ct);
 
         // 6. KB Content — FAQ
         var faqContent = @"# Cau hoi pho bien
@@ -139,6 +159,8 @@ Doi tra trong 7 ngay neu san pham bi loi hoac khong dung mo ta. Lien he hotline 
         faqVersion.Deploy();
         _db.KbVersions.Add(faqVersion);
         await _db.SaveChangesAsync(ct);
+        faqModule.ActivateVersion(faqVersion.Id);
+        await _db.SaveChangesAsync(ct);
 
         // 7. KB Content — Chinh sach
         var chinhSachContent = @"# Chinh sach Huyen Song Khoe
@@ -167,6 +189,8 @@ Doi tra trong 7 ngay neu san pham bi loi hoac khong dung mo ta. Lien he hotline 
         var chinhSachVersion = KbVersion.Create(chinhSachModule.Id, 1, chinhSachContent, adminUser.Id);
         chinhSachVersion.Deploy();
         _db.KbVersions.Add(chinhSachVersion);
+        await _db.SaveChangesAsync(ct);
+        chinhSachModule.ActivateVersion(chinhSachVersion.Id);
         await _db.SaveChangesAsync(ct);
 
         // 8. KB Content — Compliance
@@ -197,13 +221,11 @@ Neu khach mo ta: dau nguc, kho tho nghiem trong, mat tinh than, dau dau cuc do -
         complianceVersion.Deploy();
         _db.KbVersions.Add(complianceVersion);
         await _db.SaveChangesAsync(ct);
+        complianceModule.ActivateVersion(complianceVersion.Id);
+        await _db.SaveChangesAsync(ct);
 
+        if (transaction is not null) await transaction.CommitAsync(ct);
         _logger.LogInformation("Database seeded successfully: tenant={TenantId}, admin={AdminEmail}", tenant.Id, adminUser.Email);
-    }
-
-    private static string HashPassword(string password)
-    {
-        return Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(password)));
     }
 
     private static string CreateAdminHash(string password)

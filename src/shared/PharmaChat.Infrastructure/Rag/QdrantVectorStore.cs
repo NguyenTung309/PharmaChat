@@ -15,16 +15,53 @@ public sealed partial class QdrantVectorStore : IVectorStore
         _logger = logger;
     }
 
-    public async Task EnsureCollectionAsync(string collection, int vectorSize, CancellationToken ct = default)
+    public Task EnsureCollectionAsync(string collection, int vectorSize, CancellationToken ct = default)
+        => CheckCollectionAsync(collection,vectorSize,true,ct);
+    public async Task DropCollectionAsync(string collection, CancellationToken ct = default)
+    {
+        using var response=await _httpClientFactory.CreateClient("qdrant").DeleteAsync($"/collections/{collection}",ct);
+        if(response.StatusCode!=System.Net.HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
+    }
+    public Task ValidateCollectionAsync(string collection, int vectorSize, CancellationToken ct = default)
+        => CheckCollectionAsync(collection,vectorSize,false,ct);
+    private async Task CheckCollectionAsync(string collection,int vectorSize,bool createIfMissing,CancellationToken ct)
     {
         var client = _httpClientFactory.CreateClient("qdrant");
-        var getResp = await client.GetAsync($"/collections/{collection}", ct).ConfigureAwait(false);
-        if (getResp.IsSuccessStatusCode) return;
+        using var getResp = await client.GetAsync($"/collections/{collection}", ct).ConfigureAwait(false);
+        if (getResp.IsSuccessStatusCode)
+        {
+            using var metadata = JsonDocument.Parse(await getResp.Content.ReadAsStringAsync(ct));
+            var vectors = metadata.RootElement.GetProperty("result").GetProperty("config").GetProperty("params").GetProperty("vectors");
+            if (vectors.GetProperty("size").GetInt32() != vectorSize || vectors.GetProperty("distance").GetString() != "Cosine")
+                throw new InvalidOperationException("Vector collection dimension or distance mismatch.");
+            return;
+        }
+        if (getResp.StatusCode != System.Net.HttpStatusCode.NotFound) getResp.EnsureSuccessStatusCode();
+        if(!createIfMissing) throw new InvalidOperationException("Verified vector collection unavailable.");
 
         var payload = new { vectors = new { size = vectorSize, distance = "Cosine" } };
         var createResp = await client.PutAsJsonAsync($"/collections/{collection}", payload, ct).ConfigureAwait(false);
         createResp.EnsureSuccessStatusCode();
         LogCollectionCreated(_logger, collection, vectorSize);
+    }
+
+    public async Task<IReadOnlyList<VectorMatch>> ReadPointsAsync(string collection, IReadOnlyList<string> ids, CancellationToken ct = default)
+    {
+        using var response = await _httpClientFactory.CreateClient("qdrant").PostAsJsonAsync($"/collections/{collection}/points",
+            new { ids, with_payload = true, with_vector = false }, ct);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<SearchResponse>(cancellationToken: ct);
+        return result?.Result?.Select(r => new VectorMatch(r.Id,0,r.Payload ?? new Dictionary<string,string>())).ToArray() ?? [];
+    }
+
+    public Task<long> CountAsync(string collection, CancellationToken ct = default) => CountPointsAsync(collection,null,ct);
+    public Task<long> CountAsync(string collection, IReadOnlyList<VectorMetadataFilter> filters, CancellationToken ct = default) => CountPointsAsync(collection,filters,ct);
+    private async Task<long> CountPointsAsync(string collection,IReadOnlyList<VectorMetadataFilter>? filters,CancellationToken ct)
+    {
+        using var response = await _httpClientFactory.CreateClient("qdrant").PostAsJsonAsync($"/collections/{collection}/points/count",new { exact=true, filter=BuildFilter(filters) },ct);
+        response.EnsureSuccessStatusCode();
+        using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return json.RootElement.GetProperty("result").GetProperty("count").GetInt64();
     }
 
     public async Task UpsertAsync(string collection, IEnumerable<VectorRecord> records, CancellationToken ct = default)
@@ -38,13 +75,7 @@ public sealed partial class QdrantVectorStore : IVectorStore
 
         var payload = new { points };
         var client = _httpClientFactory.CreateClient("qdrant");
-        var response = await client.PostAsJsonAsync($"/collections/{collection}/points", payload, ct).ConfigureAwait(false);
-
-        if ((int)response.StatusCode == 404)
-        {
-            LogRetryEnsure(_logger, collection);
-            response = await client.PostAsJsonAsync($"/collections/{collection}/points", payload, ct).ConfigureAwait(false);
-        }
+        var response = await client.PutAsJsonAsync($"/collections/{collection}/points?wait=true", payload, ct).ConfigureAwait(false);
 
         response.EnsureSuccessStatusCode();
         LogUpserted(_logger, collection, points.Count);
@@ -70,7 +101,10 @@ public sealed partial class QdrantVectorStore : IVectorStore
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        var result = JsonSerializer.Deserialize<SearchResponse>(json);
+        var result = JsonSerializer.Deserialize<SearchResponse>(json, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        });
 
         return result?.Result?.Select(r => new VectorMatch(
             r.Id,
@@ -83,7 +117,7 @@ public sealed partial class QdrantVectorStore : IVectorStore
     {
         var deleteRequest = new { points = ids.ToList() };
         var client = _httpClientFactory.CreateClient("qdrant");
-        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete", deleteRequest, ct).ConfigureAwait(false);
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete?wait=true", deleteRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         LogDeleted(_logger, collection, ids.Count());
     }
@@ -92,7 +126,7 @@ public sealed partial class QdrantVectorStore : IVectorStore
     {
         var deleteRequest = new { filter = BuildFilter(filters) };
         var client = _httpClientFactory.CreateClient("qdrant");
-        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete", deleteRequest, ct).ConfigureAwait(false);
+        var response = await client.PostAsJsonAsync($"/collections/{collection}/points/delete?wait=true", deleteRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         LogFilterDeleted(_logger, collection, filters.Count);
     }
@@ -125,9 +159,6 @@ public sealed partial class QdrantVectorStore : IVectorStore
 
     [LoggerMessage(EventId = 9003, Level = LogLevel.Information, Message = "Qdrant collection created: {Collection}, dim={VectorSize}")]
     private static partial void LogCollectionCreated(ILogger logger, string collection, int vectorSize);
-
-    [LoggerMessage(EventId = 9004, Level = LogLevel.Warning, Message = "Qdrant collection {Collection} not found on upsert, retrying after ensure")]
-    private static partial void LogRetryEnsure(ILogger logger, string collection);
 
     [LoggerMessage(EventId = 9005, Level = LogLevel.Information, Message = "Qdrant filter-delete: collection={Collection}, filterCount={FilterCount}")]
     private static partial void LogFilterDeleted(ILogger logger, string collection, int filterCount);

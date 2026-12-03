@@ -10,6 +10,10 @@ using PharmaChat.Domain.Integrations;
 using PharmaChat.Domain.KnowledgeBase;
 using PharmaChat.Domain.LlmConfig;
 using PharmaChat.Domain.Tenants;
+using PharmaChat.Domain.Jobs;
+using PharmaChat.Domain.Notifications;
+using PharmaChat.Domain.Audit;
+using PharmaChat.Domain.Orders;
 
 namespace PharmaChat.Api.Persistence;
 
@@ -44,10 +48,14 @@ public sealed class AppDbContext : DbContext
     // Conversations
     public DbSet<Conversation> Conversations => Set<Conversation>();
     public DbSet<Message> Messages => Set<Message>();
+    public DbSet<InboundEvent> InboundEvents => Set<InboundEvent>();
+    public DbSet<ChatEvent> ChatEvents => Set<ChatEvent>();
 
     // Knowledge Base
     public DbSet<KbModule> KbModules => Set<KbModule>();
     public DbSet<KbVersion> KbVersions => Set<KbVersion>();
+    public DbSet<KbPublishOperation> KbPublishOperations => Set<KbPublishOperation>();
+    public DbSet<KbDocument> KbDocuments => Set<KbDocument>();
     public DbSet<KbTestCase> KbTestCases => Set<KbTestCase>();
     public DbSet<KbSuggestion> KbSuggestions => Set<KbSuggestion>();
 
@@ -57,6 +65,7 @@ public sealed class AppDbContext : DbContext
     // Agents
     public DbSet<AgentSession> AgentSessions => Set<AgentSession>();
     public DbSet<AgentTrace> AgentTraces => Set<AgentTrace>();
+    public DbSet<AiProviderTestRecord> AiProviderTests => Set<AiProviderTestRecord>();
 
     // Integrations
     public DbSet<MetaConfig> MetaConfigs => Set<MetaConfig>();
@@ -67,10 +76,164 @@ public sealed class AppDbContext : DbContext
     // LLM Config
     public DbSet<LlmConfig> LlmConfigs => Set<LlmConfig>();
     public DbSet<EmbeddingConfig> EmbeddingConfigs => Set<EmbeddingConfig>();
+    public DbSet<BackgroundJob> BackgroundJobs => Set<BackgroundJob>();
+    public DbSet<Notification> Notifications => Set<Notification>();
+    public DbSet<NotificationRead> NotificationReads => Set<NotificationRead>();
+    public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+    public DbSet<ConversationCart> ConversationCarts => Set<ConversationCart>();
+    public DbSet<ConversationCartItem> ConversationCartItems => Set<ConversationCartItem>();
+    public DbSet<SalesActionReceipt> SalesActionReceipts => Set<SalesActionReceipt>();
+    public DbSet<BankSettings> BankSettings => Set<BankSettings>();
+    public DbSet<PaymentImageAsset> PaymentImageAssets => Set<PaymentImageAsset>();
+    public DbSet<Order> Orders => Set<Order>();
+    public DbSet<OrderItem> OrderItems => Set<OrderItem>();
+    public DbSet<OrderEvent> OrderEvents => Set<OrderEvent>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.Entity<Order>(e => {
+            e.ToTable("orders", t => t.UseSqlOutputClause(false)); e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
+            e.HasAlternateKey(x => new { x.TenantId, x.ConversationId, x.Id });
+            e.HasIndex(x => new { x.TenantId, x.ConversationId, x.CheckoutCartRevision }).IsUnique();
+            e.Property(x => x.Code).HasMaxLength(28).IsUnicode(false);
+            e.Property(x => x.PaymentStatus).HasMaxLength(32).IsUnicode(false);
+        });
+        modelBuilder.Entity<OrderItem>(e => {
+            e.ToTable("order_items", t => t.UseSqlOutputClause(false)); e.HasKey(x => x.Id);
+            e.HasOne<Order>().WithMany().HasForeignKey(x => new { x.TenantId, x.OrderId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<OrderEvent>(e => {
+            e.ToTable("order_events", t => t.UseSqlOutputClause(false)); e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasMaxLength(32).IsUnicode(false);
+            e.Property(x => x.Sequence).ValueGeneratedOnAdd().HasDefaultValueSql("NEXT VALUE FOR message_sequence");
+            e.HasOne<Order>().WithMany().HasForeignKey(x => new { x.TenantId, x.ConversationId, x.OrderId })
+                .HasPrincipalKey(x => new { x.TenantId, x.ConversationId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<Conversation>().HasAlternateKey(x => new { x.TenantId, x.Id });
+        modelBuilder.Entity<PaymentImageAsset>(e =>
+        {
+            e.ToTable("payment_image_assets", table => table.UseSqlOutputClause(false));
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.ConversationId, x.Id });
+            e.Property(x => x.Sha256).HasMaxLength(64).IsUnicode(false);
+            e.HasOne<Conversation>().WithMany().HasForeignKey(x => new { x.TenantId, x.ConversationId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<Message>().HasOne<PaymentImageAsset>().WithMany()
+            .HasForeignKey(x => new { x.TenantId, x.ConversationId, x.PaymentImageId })
+            .HasPrincipalKey(x => new { x.TenantId, x.ConversationId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        modelBuilder.Entity<BankSettings>(e =>
+        {
+            e.HasKey(x => x.TenantId);
+            e.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.NoAction);
+            e.Property(x => x.BankBin).HasMaxLength(6).IsUnicode(false).UseCollation("Latin1_General_100_BIN2_UTF8");
+            e.Property(x => x.BankName).HasMaxLength(128);
+            e.Property(x => x.AccountNumber).HasMaxLength(34).IsUnicode(false).UseCollation("Latin1_General_100_BIN2_UTF8");
+            e.Property(x => x.AccountName).HasMaxLength(128);
+        });
+        modelBuilder.Entity<SalesActionReceipt>(e => {
+            e.HasKey(x => new { x.TenantId, x.ConversationId, x.SourceMessageId, x.ActionIndex });
+            e.HasOne<Order>().WithMany().HasForeignKey(x => new { x.TenantId, x.ConversationId, x.OrderId })
+                .HasPrincipalKey(x => new { x.TenantId, x.ConversationId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<ConversationCart>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
+            e.HasIndex(x => new { x.TenantId, x.ConversationId }).IsUnique();
+            e.Property(x => x.Revision).IsConcurrencyToken();
+            e.Property(x => x.RecipientName).HasMaxLength(256);
+            e.Property(x => x.Phone).HasMaxLength(32);
+            e.Property(x => x.Address).HasMaxLength(1024);
+            e.Property(x => x.CheckState).HasMaxLength(32).IsUnicode(false);
+            e.Property(x => x.CheckReason).HasMaxLength(64).IsUnicode(false);
+            e.Property(x => x.QuoteFingerprint).HasMaxLength(64).IsUnicode(false);
+            e.HasMany(x => x.Items).WithOne().HasForeignKey(x => new { x.TenantId, x.CartId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+            e.HasOne<Conversation>().WithMany().HasForeignKey(x => x.ConversationId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<ConversationCartItem>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.CartId, x.NormalizedCode }).IsUnique();
+            e.Property(x => x.ProductCode).HasMaxLength(128);
+            e.Property(x => x.NormalizedCode).HasMaxLength(128).UseCollation("Latin1_General_100_BIN2");
+            e.Property(x => x.Name).HasMaxLength(512);
+            e.Property(x => x.Unit).HasMaxLength(128);
+            e.Property(x => x.ModuleCode).HasMaxLength(64);
+            e.Property(x => x.ContentHash).HasMaxLength(64).IsUnicode(false);
+            e.Property(x => x.ChunkHash).HasMaxLength(64).IsUnicode(false);
+            e.Property(x => x.RowHash).HasMaxLength(64).IsUnicode(false);
+        });
+
+        modelBuilder.Entity<KbPublishOperation>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Action).HasMaxLength(16);
+            e.HasIndex(x => new { x.TenantId, x.RequestId }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.JobId }).IsUnique();
+            e.Property(x => x.ContentChecksum).HasMaxLength(64);
+            e.Property(x => x.ModuleCode).HasMaxLength(64);
+            e.HasOne<BackgroundJob>().WithMany().HasForeignKey(x => x.JobId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<KbDocument>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.TenantId, x.RequestId }).IsUnique();
+            e.HasIndex(x => x.VersionId).IsUnique();
+            e.Property(x => x.StorageKey).HasMaxLength(32);
+            e.Property(x => x.OriginalName).HasMaxLength(255);
+            e.Property(x => x.ContentType).HasMaxLength(128);
+            e.Property(x => x.Extension).HasMaxLength(8);
+            e.Property(x => x.Sha256).HasMaxLength(64);
+            e.HasOne<KbVersion>().WithMany().HasForeignKey(x => x.VersionId).OnDelete(DeleteBehavior.NoAction);
+            e.HasOne<BackgroundJob>().WithMany().HasForeignKey(x => x.JobId).OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<InboundEvent>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.PageId).HasMaxLength(128);
+            e.Property(x => x.ProviderMessageId).HasMaxLength(256);
+            e.HasIndex(x => new { x.TenantId, x.PageId, x.ProviderMessageId }).IsUnique();
+        });
+        modelBuilder.Entity<ChatEvent>().HasKey(x => x.Id);
+
+        modelBuilder.Entity<BackgroundJob>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
+            e.HasOne<BackgroundJob>().WithMany().HasForeignKey(x => new { x.TenantId, x.DependsOnJobId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+            e.HasIndex(x => new { x.TenantId, x.Kind, x.DedupeKey }).IsUnique();
+            e.Property(x => x.Kind).HasMaxLength(64);
+            e.Property(x => x.DedupeKey).HasMaxLength(128);
+            e.Property(x => x.Status).HasMaxLength(32);
+            e.Property(x => x.LeaseOwner).HasMaxLength(128);
+            e.Property(x => x.ProgressPhase).HasMaxLength(64);
+            e.Property(x => x.ErrorCode).HasMaxLength(64);
+        });
+        modelBuilder.Entity<Notification>(e =>
+        {
+            e.HasOne<Order>().WithMany().HasForeignKey(x => new { x.TenantId, x.ConversationId, x.OrderId })
+                .HasPrincipalKey(x => new { x.TenantId, x.ConversationId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.TenantId, x.EventKey }).IsUnique();
+            e.Property(x => x.EventKey).HasMaxLength(160);
+            e.Property(x => x.Title).HasMaxLength(256);
+            e.Property(x => x.Body).HasMaxLength(1024);
+        });
+        modelBuilder.Entity<NotificationRead>().HasKey(x => new { x.TenantId, x.NotificationId, x.UserId });
+        modelBuilder.Entity<AuditLog>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ActorType).HasMaxLength(16);
+            e.Property(x => x.Action).HasMaxLength(64);
+        });
 
         // Apply snake_case naming convention
         foreach (var entity in modelBuilder.Model.GetEntityTypes())
@@ -143,7 +306,23 @@ public sealed class AppDbContext : DbContext
     });
     modelBuilder.Entity<KbVersion>(entity =>
     {
+        entity.ToTable("kb_versions", table => table.UseSqlOutputClause(false));
         entity.Property(e => e.AccuracyScore).HasPrecision(5, 4);
+        entity.HasIndex(e => new { e.KbModuleId, e.Version }).IsUnique();
+        entity.Ignore(e => e.CanEdit);
+        entity.Property(e => e.SourceChecksum).HasMaxLength(64).IsUnicode(false);
+        entity.HasAlternateKey(e => new { e.KbModuleId, e.Id });
+        entity.HasOne<KbVersion>().WithMany().HasForeignKey(e => new { e.KbModuleId, e.SourceVersionId })
+            .HasPrincipalKey(e => new { e.KbModuleId, e.Id }).OnDelete(DeleteBehavior.NoAction);
+        entity.HasOne<KbVersion>().WithMany().HasForeignKey(e => new { e.KbModuleId, e.BaseVersionId })
+            .HasPrincipalKey(e => new { e.KbModuleId, e.Id }).OnDelete(DeleteBehavior.NoAction);
+        entity.Property(e => e.PublishJobId).IsConcurrencyToken();
+        entity.HasOne<BackgroundJob>().WithMany().HasForeignKey(e => e.PublishJobId).OnDelete(DeleteBehavior.NoAction);
+        entity.HasOne<BackgroundJob>().WithMany().HasForeignKey(e => e.IngestionJobId).OnDelete(DeleteBehavior.NoAction);
+        entity.Property(e => e.ContentChecksum).HasMaxLength(64).HasComputedColumnSql(
+            "CONVERT(VARCHAR(64),HASHBYTES('SHA2_256',CONVERT(VARCHAR(MAX),content_md COLLATE Latin1_General_100_BIN2_UTF8)),2)", stored: true);
+        entity.Property(e => e.IngestionStatus).HasMaxLength(16);
+        entity.Property(e => e.IngestionErrorCode).HasMaxLength(64);
     });
     modelBuilder.Entity<LlmConfig>(entity =>
     {
@@ -195,6 +374,10 @@ public sealed class AppDbContext : DbContext
             entity.Property(e => e.Platform).HasMaxLength(32);
             entity.Property(e => e.ExternalThreadId).HasMaxLength(256);
             entity.Property(e => e.Status).HasMaxLength(32);
+            entity.Property(e => e.PageId).HasMaxLength(128);
+            entity.Property(e => e.RecipientPsid).HasMaxLength(128);
+            entity.Property(e => e.ReplyMode).HasMaxLength(8);
+            entity.Property(e => e.ModeRevision).IsConcurrencyToken();
             entity.HasIndex(e => new { e.TenantId, e.Platform, e.ExternalThreadId }).IsUnique();
             entity.Ignore(e => e.IsDeleted);
         });
@@ -206,6 +389,15 @@ public sealed class AppDbContext : DbContext
             entity.Property(e => e.Direction).HasMaxLength(8);
             entity.Property(e => e.SenderType).HasMaxLength(16);
             entity.Property(e => e.ContentType).HasMaxLength(32);
+            entity.Property(e => e.Sequence).ValueGeneratedOnAdd().HasDefaultValueSql("NEXT VALUE FOR message_sequence");
+            entity.Property(e => e.DeliveryStatus).HasMaxLength(32);
+            entity.Property(e => e.ProviderMessageId).HasMaxLength(256);
+            entity.HasIndex(e => new { e.TenantId, e.ConversationId, e.ClientRequestId }).IsUnique()
+                .HasFilter("[client_request_id] IS NOT NULL");
+        });
+
+        modelBuilder.Entity<AiProviderTestRecord>(entity => {
+            entity.ToTable("ai_provider_tests"); entity.HasKey(e=>new { e.TenantId,e.AttemptId });
         });
 
         // Configure KbModule

@@ -1,36 +1,41 @@
-﻿# PharmaChat — Agent Instructions
+# PharmaChat — Agent Instructions
 
-## Auto-test Policy
+## Canonical checkout
 
-After every implementation task (feature, fix, refactor), you MUST verify with Playwright MCP tools before marking complete.
+Implement in `.worktrees/t01` relative to repository root; if already there, stay
+there. Inspect `git worktree list` and `git status --short` before editing. Preserve
+uncommitted product work. Root contains Git, environment and protected migrations;
+it no longer contains a second runnable application.
 
-### Workflow
+## Implementation scope
 
-1. Start dev server if not running: cd src/pharmachat-web && npm run dev (port 3000, API proxy to 5000)
-2. Use Playwright MCP tools to navigate to the changed page
-3. Interact with the relevant UI elements
-4. Take a screenshot to confirm the result
-5. If the test reveals a bug, fix it before finishing
+From the canonical checkout, read `docs/.sdd/README.md` and
+`docs/.sdd/CURRENT-STATE.md`, then `docs/.sdd/plans/2026-10-29-session-task-plan.md`
+and `docs/.sdd/plans/2026-11-17-batch-multi-agent-plan.md`. Load the selected child
+detail and its spec dependencies. UI changes also require the retained UI spec
+and UI plan. Existing product components and those contracts are the references.
 
-### Playwright MCP tools available
+The selected batch is the execution boundary. Complete children in dependency
+order with verification and independent review. Use one code writer in the dirty
+worktree; independent read-only preparation/review may run in parallel. Keep
+business, UI and live-provider gates separate. VietQR integration remains deferred.
 
-- rowser_navigate — go to a URL
-- rowser_click — click an element
-- rowser_type — type into an input
-- rowser_snapshot — get accessibility tree
-- rowser_screenshot — capture current state
-- rowser_evaluate — run JS in the page
+## Cleanup decision and verification
 
-### Test scope
+On 19/11/2026 the user authorized deletion of tests, demos, historical evidence,
+legacy docs and build/cache while keeping product code, env, migrations/data and
+upcoming plans. Historical ledger status is retained, not re-certified by cleanup.
+Future plans still require meaningful verification; recreate needed checks rather
+than assuming deleted test projects or screenshots exist.
 
-- UI changes: navigate to the affected page, interact, screenshot
-- API/backend changes that affect the UI: verify the UI still works correctly
-- New pages: full navigation flow test
+After implementation, build affected product projects. Use Playwright MCP to
+navigate, interact and capture a screenshot of the affected UI before declaring
+completion. Reuse port 3000 if it belongs to the intended app; otherwise start Vite
+from `src/pharmachat-web`. Save temporary screenshots/logs outside the repository
+unless requested as deliverables. If MCP is unavailable, use a suitable CLI check
+and state the limitation. A frontend-only check does not certify backend/live flows.
 
-### Rules
-
-- Never claim "done" without at least one Playwright screenshot of the changed feature
-- If dev server is already running on port 3000, reuse it
-- Use --headless browser (already configured) — no visible window needed
-- If Playwright MCP is unavailable, fall back to 
-px playwright test if test files exist
+Protect `.git`, `.env`, migrations and SQL/Qdrant/original-document storage. Run
+verification against isolated resources; starting the normal API can migrate and
+bootstrap its configured database. Commit/push/deploy and live writes require the
+user's authorization.
