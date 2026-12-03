@@ -9,39 +9,39 @@ namespace PharmaChat.Infrastructure.Kb;
 public partial class KbDeployService(
     IEmbeddingProvider embedder,
     IVectorStore store,
-    ILogger<KbDeployService> logger)
+    ILogger<KbDeployService> logger,
+    IActiveKbVersionResolver resolver)
 {
     public virtual async Task<int> EmbedAndUpsertAsync(Guid kbVersionId, string contentMd, string moduleCode, Guid tenantId, CancellationToken ct)
     {
-        var chunks = ChunkContent(contentMd);
-        if (chunks.Count == 0) return 0;
-
-        var records = new List<VectorRecord>();
-        var collection = "kb_versions";
-
-        foreach (var (idx, chunk) in chunks.Select((c, i) => (i, c)))
-        {
-            ct.ThrowIfCancellationRequested();
-            var embedding = await EmbedWithRetryAsync(chunk, ct).ConfigureAwait(false);
-            records.Add(new VectorRecord(
-                Id: ChunkPointId(kbVersionId, idx),
-                Embedding: embedding,
-                Metadata: new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["tenant_id"] = tenantId.ToString(),
-                    ["module_code"] = moduleCode,
-                    ["kb_version_id"] = kbVersionId.ToString(),
-                    ["chunk_index"] = idx.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    ["snippet"] = chunk,
-                }));
-        }
-
-        await store.UpsertAsync(collection, records, ct).ConfigureAwait(false);
-        LogDeployed(logger, moduleCode, kbVersionId, records.Count, collection);
-        return records.Count;
+        var snapshot = await resolver.ResolveActiveSnapshotAsync(tenantId,null,ct);
+        var generation = snapshot.Generation ?? throw new InvalidOperationException("Run developer reindex before publishing knowledge.");
+        return (await BuildAsync(kbVersionId,contentMd,moduleCode,
+            new PharmaChat.Domain.Agents.AiUsageContext(tenantId,Guid.NewGuid(),"kb_processing",KbVersionId:kbVersionId),generation,ct)).Count;
     }
 
-    internal static List<string> ChunkContent(string contentMd, int maxChunkChars = 1000)
+    public async Task<IReadOnlyList<string>> BuildAsync(Guid version, string content, string module,
+        PharmaChat.Domain.Agents.AiUsageContext context, EmbeddingGenerationSnapshot generation, CancellationToken ct, Func<int,Task>? progress = null)
+    {
+        await store.EnsureCollectionAsync(generation.Collection,generation.Dimension,ct);
+        var chunks=ChunkContent(content); var hashes=new List<string>();
+        foreach(var (chunk,index) in chunks.Select((text,i)=>(text,i)))
+        {
+            var result=await embedder.EmbedAsync(new(chunk,context with { KbVersionId=version },generation),ct);
+            if (result.Vector.Length!=generation.Dimension) throw new EmbeddingDimensionException();
+            var hash=EmbeddingIdentity.Hash(chunk); hashes.Add(hash);
+            await store.UpsertAsync(generation.Collection,[new VectorRecord(ChunkPointId(version,index),result.Vector,
+                new Dictionary<string,string> {
+                    ["tenant_id"]=context.TenantId.ToString(), ["generation_id"]=generation.GenerationId.ToString(),
+                    ["module_code"]=module,["kb_version_id"]=version.ToString(),["chunk_index"]=index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["snippet"]=chunk,["chunk_hash"]=hash })],ct);
+            if(progress is not null) await progress(index+1);
+        }
+        logger.LogInformation("Indexed {Count} chunks into generation {GenerationId}", hashes.Count, generation.GenerationId);
+        return hashes;
+    }
+
+    public static List<string> ChunkContent(string contentMd, int maxChunkChars = 1000)
     {
         if (string.IsNullOrWhiteSpace(contentMd)) return [];
 
@@ -91,47 +91,10 @@ public partial class KbDeployService(
         }
     }
 
-    public virtual async Task DeleteVectorsAsync(Guid kbVersionId, CancellationToken ct)
-    {
-        var filters = new List<VectorMetadataFilter>
-        {
-            new("kb_version_id", [kbVersionId.ToString()])
-        };
-        await store.DeleteByFilterAsync("kb_versions", filters, ct).ConfigureAwait(false);
-        LogDeleted(logger, kbVersionId);
-    }
-
-    internal static string ChunkPointId(Guid versionId, int chunkIndex)
+    public static string ChunkPointId(Guid versionId, int chunkIndex)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{versionId:N}:{chunkIndex}"));
         return new Guid(bytes.AsSpan(0, 16)).ToString();
     }
 
-    private async Task<ReadOnlyMemory<float>> EmbedWithRetryAsync(string text, CancellationToken ct)
-    {
-        const int maxAttempts = 4;
-        var baseDelay = TimeSpan.FromSeconds(8);
-
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                return await embedder.EmbedAsync(text, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (attempt < maxAttempts && ex is not OperationCanceledException)
-            {
-                LogEmbedRetry(logger, attempt, maxAttempts, ex.Message);
-                await Task.Delay(baseDelay * attempt, ct).ConfigureAwait(false);
-            }
-        }
-    }
-
-    [LoggerMessage(EventId = 8001, Level = LogLevel.Information, Message = "KB deploy: {Module} v{Version} -> {ChunkCount} chunks into {Collection}")]
-    private static partial void LogDeployed(ILogger logger, string module, Guid version, int chunkCount, string collection);
-
-    [LoggerMessage(EventId = 8002, Level = LogLevel.Warning, Message = "KB embed retry (attempt {Attempt}/{MaxAttempts}): {Reason}")]
-    private static partial void LogEmbedRetry(ILogger logger, int attempt, int maxAttempts, string reason);
-
-    [LoggerMessage(EventId = 8003, Level = LogLevel.Information, Message = "KB delete vectors: versionId={VersionId}")]
-    private static partial void LogDeleted(ILogger logger, Guid versionId);
 }

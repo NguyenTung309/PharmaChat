@@ -1,7 +1,9 @@
 using System.Text;
-using MassTransit;
-using Microsoft.Extensions.Caching.Distributed;
+using PharmaChat.Infrastructure.Usage;
+using PharmaChat.Infrastructure.Configuration;
+using Microsoft.Extensions.Options;
 using PharmaChat.Agents.Core.Chat;
+using PharmaChat.Agents.Core.Llm;
 using Polly;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
@@ -13,13 +15,16 @@ using PharmaChat.Api.Hubs;
 using PharmaChat.Api.Middleware;
 using PharmaChat.Api.Persistence;
 using PharmaChat.Api.Services;
+using PharmaChat.Api.Services.Jobs;
 using PharmaChat.Agents.Core.Rag;
 using PharmaChat.Agents.Core.Skills;
 using PharmaChat.Infrastructure.Kb;
+using PharmaChat.Infrastructure.Documents;
 using PharmaChat.Infrastructure.Rag;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
 // Load environment variables from .env file
+if (Environment.GetEnvironmentVariable("PHARMACHAT_SKIP_DOTENV") != "1")
 try
 {
     // Search for .env in current directory and parent directories
@@ -75,12 +80,6 @@ var envVarMap = new Dictionary<string, string>
     ["META_ENABLE_INSTAGRAM"] = "Meta__EnableInstagram",
     ["JWT_SIGNING_KEY"] = "Jwt__SigningKey",
     ["SA_PASSWORD"] = "ConnectionStrings__SqlServer__Password",
-    ["REDIS_PASSWORD"] = "ConnectionStrings__Redis__Password",
-    ["RABBITMQ_USER"] = "RabbitMQ__User",
-    ["RABBITMQ_PASS"] = "RabbitMQ__Pass",
-    ["OPENAI_API_KEY"] = "OpenAI__ApiKey",
-    ["EMBEDDING_API_KEY"] = "Embedding__ApiKey",
-    ["LLM_API_KEY"] = "AgentService__ApiKey",
     ["AGENT_API_KEY"] = "AgentService__ApiKey",
 };
 foreach (var (envKey, configKey) in envVarMap)
@@ -91,10 +90,12 @@ foreach (var (envKey, configKey) in envVarMap)
         Environment.SetEnvironmentVariable(configKey, envValue);
     }
 }
-Console.WriteLine($"[API] Meta config: AppId={(Environment.GetEnvironmentVariable("META_APP_ID") ?? "(empty)")}, AppSecret={(Environment.GetEnvironmentVariable("META_APP_SECRET") is { Length: > 0 } s ? $"set ({s.Length} chars)" : "(empty)")}");
+AiRuntimeOptionsResolver.ApplyEnvironmentAliases();
 
-var builder = WebApplication.CreateBuilder(args);
+var commandMode=AiDeveloperCommands.IsCommand(args);
+var builder = WebApplication.CreateBuilder(commandMode ? [] : args);
 var isTest = builder.Environment.EnvironmentName == "Test";
+builder.Services.AddSingleton(sp => AiRuntimeOptionsResolver.Resolve(sp.GetRequiredService<IConfiguration>()));
 
 // JWT — Jwt:SigningKey must be set (via env var JWT_SIGNING_KEY in Docker,
 // or Jwt:SigningKey in user-secrets/ENV elsewhere). appsettings.json has a placeholder.
@@ -136,11 +137,8 @@ if (!isTest)
 }
 builder.Services.AddSingleton(jwtSettings);
 
-builder.Services.Configure<EmbeddingOptions>(builder.Configuration.GetSection(EmbeddingOptions.SectionName));
-var embeddingOptions = builder.Configuration.GetSection(EmbeddingOptions.SectionName).Get<EmbeddingOptions>() ?? new EmbeddingOptions();
-if (string.IsNullOrWhiteSpace(embeddingOptions.BaseUrl))
-    embeddingOptions.OpenAiBaseUrlFallback = builder.Configuration["OpenAI:BaseUrl"];
-builder.Services.AddSingleton(embeddingOptions);
+builder.Services.AddSingleton(sp => EmbeddingOptions.FromRuntime(sp.GetRequiredService<AiRuntimeConfiguration>()));
+builder.Services.AddSingleton(sp => LlmOptions.FromRuntime(sp.GetRequiredService<AiRuntimeConfiguration>()));
 
 // Database
 if (isTest)
@@ -150,11 +148,29 @@ else
 
 builder.Services.AddSignalR();
 
-if (isTest) { builder.Services.AddDistributedMemoryCache(); builder.Services.AddMemoryCache(); }
-else { builder.Services.AddStackExchangeRedisCache(o => { o.Configuration = builder.Configuration.GetConnectionString("Redis"); o.InstanceName = "pharmachat_"; }); }
+
 
 builder.Services.AddScoped<TenantAccessor>();
 builder.Services.AddScoped<ITenantAccessor>(sp => sp.GetRequiredService<TenantAccessor>());
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped(sp => new AiUsageQueryService(
+    sp.GetRequiredService<AppDbContext>().Database.GetConnectionString()
+        ?? throw new InvalidOperationException("SQL connection is required for AI usage reports."),
+    sp.GetRequiredService<IUsageBudget>(), sp.GetRequiredService<AiRuntimeConfiguration>(),
+    sp.GetRequiredService<TimeProvider>()));
+builder.Services.AddScoped<SqlJobStore>();
+builder.Services.AddScoped<NotificationService>();
+builder.Services.AddSingleton<JobWakeSignal>();
+builder.Services.AddScoped<DurableMessageService>();
+builder.Services.AddScoped<ConversationModeService>();
+builder.Services.AddScoped<ConversationHistoryReader>();
+builder.Services.AddSingleton<IChatAgent>(sp => sp.GetRequiredService<AgentGrpcClient>());
+builder.Services.AddScoped<IJobHandler, AgentTurnJobHandler>();
+builder.Services.AddScoped<IJobHandler, MetaSendJobHandler>();
+builder.Services.AddScoped<IJobHandler, EmbeddingReindexJobHandler>();
+if (!isTest) builder.Services.AddHostedService<ChatEventWorker>();
+if (!isTest) builder.Services.AddHostedService<AiUsageEventWorker>();
+if (!isTest) builder.Services.AddHostedService<JobWorker>();
 builder.Services.AddSingleton<IModelCacheKeyFactory, TenantModelCacheKeyFactory>();
 
 builder.Services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
@@ -166,72 +182,127 @@ builder.Services.AddScoped<IKbModuleRepository, KbModuleRepository>();
 builder.Services.AddScoped<TokenService>();
 builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<KbService>();
+builder.Services.AddScoped<KbPublishService>();
+builder.Services.AddScoped<IJobHandler, KbPublishJobHandler>();
+builder.Services.AddScoped<KbArtifactCleanup>();
+builder.Services.AddScoped<KbVersionWriter>();
+builder.Services.AddScoped<KbDocumentService>();
+builder.Services.AddScoped<IJobHandler, KbIngestionJobHandler>();
+builder.Services.AddSingleton(_ =>
+{
+    var path = Path.GetFullPath(builder.Configuration["Documents:RootPath"]
+        ?? Path.Combine(builder.Environment.ContentRootPath, "App_Data", "kb-originals"));
+    var webroot = Path.GetFullPath(builder.Environment.WebRootPath ?? Path.Combine(builder.Environment.ContentRootPath, "wwwroot"));
+    if (path.Equals(webroot, StringComparison.OrdinalIgnoreCase) || path.StartsWith(webroot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Document storage must be outside webroot.");
+    return new DocumentStorage(path);
+});
 builder.Services.AddScoped<ChatService>();
 builder.Services.AddScoped<MetaService>();
 builder.Services.AddScoped<SeedDataService>();
 builder.Services.AddSingleton<AgentGrpcClient>();
+builder.Services.AddSingleton<IAgentProviderGateway>(sp=>sp.GetRequiredService<AgentGrpcClient>());
 builder.Services.AddScoped<SelfLearningService>();
 builder.Services.AddScoped<OutboundPublisher>();
-builder.Services.Configure<CostTrackerOptions>(builder.Configuration.GetSection(CostTrackerOptions.SectionName));
-builder.Services.AddSingleton<CostTracker>();
-// TODO: MassTransit v8+ requires license — re-enable when license key is configured
-// builder.Services.AddHostedService<SelfLearningWorker>();
-
-// Message queue — RabbitMQ + MassTransit (InMemory in Test)
-// TODO: MassTransit v8+ requires license — re-enable when license key is configured
-/*
-builder.Services.AddMassTransit(x =>
+builder.Services.AddSingleton<IOptions<CostTrackerOptions>>(sp => Options.Create(CostTrackerOptions.FromRuntime(sp.GetRequiredService<AiRuntimeConfiguration>())));
+builder.Services.AddSingleton<SqlUsageBudget>(sp =>
 {
-    x.AddConsumer<OutboundConsumer>();
-    if (isTest)
-    {
-        x.UsingInMemory((context, cfg) =>
-        {
-            cfg.UseMessageRetry(r => r.Exponential(3, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(2)));
-            cfg.ConfigureEndpoints(context);
-        });
-    }
-    else
-    {
-        x.UsingRabbitMq((context, cfg) =>
-        {
-            cfg.Host(builder.Configuration["RabbitMQ:Host"] ?? "localhost", "/", h =>
-            {
-                h.Username(builder.Configuration["RabbitMQ:User"] ?? "guest");
-                h.Password(builder.Configuration["RabbitMQ:Pass"] ?? "guest");
-            });
-            cfg.UseMessageRetry(r => r.Exponential(3, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(2)));
-            cfg.ConfigureEndpoints(context);
-        });
-    }
+    var options = sp.GetRequiredService<IOptions<CostTrackerOptions>>().Value;
+    return new SqlUsageBudget(builder.Configuration.GetConnectionString("SqlServer")
+        ?? throw new InvalidOperationException("SQL connection is required for usage budgets."), options.MonthlyCapUsd, options.TenantCaps);
 });
-*/
-
-builder.Services.AddScoped<CachedContactMemoryProvider>();
-builder.Services.AddScoped<CachedConversationMeta>();
-
+builder.Services.AddSingleton<IUsageBudget>(sp => sp.GetRequiredService<SqlUsageBudget>());
+builder.Services.AddSingleton<IAiUsageRecorder>(sp => new SqlAiUsageRecorder(
+    builder.Configuration.GetConnectionString("SqlServer")!, sp.GetRequiredService<SqlUsageBudget>(),
+    sp.GetRequiredService<ILogger<SqlAiUsageRecorder>>(),
+    sp.GetRequiredService<IOptions<CostTrackerOptions>>().Value.AlertThreshold));
+builder.Services.AddSingleton<CostTracker>();
 builder.Services.AddHttpClient("qdrant", c => { c.BaseAddress = new Uri(builder.Configuration["Qdrant:Url"] ?? "http://localhost:6333"); c.Timeout = TimeSpan.FromSeconds(5); })
     .AddPolicyHandler(Policy.Handle<HttpRequestException>().OrResult<HttpResponseMessage>(r => !r.IsSuccessStatusCode).WaitAndRetryAsync(3, a => TimeSpan.FromMilliseconds(200 * Math.Pow(2, a))));
 
-builder.Services.AddHttpClient("openai", c => { c.BaseAddress = new Uri(builder.Configuration["OpenAI:BaseUrl"] ?? "https://api.openai.com/v1"); c.DefaultRequestHeaders.Add("Authorization", "Bearer " + (builder.Configuration["OpenAI:ApiKey"] ?? "")); c.Timeout = TimeSpan.FromSeconds(30); });
+builder.Services.AddHttpClient("openai", (sp, c) =>
+{
+    var llm = sp.GetRequiredService<LlmOptions>();
+    if (!llm.IsConfigured) throw new InvalidOperationException("LLM configuration incomplete.");
+    c.BaseAddress = new Uri(llm.BaseUrl.TrimEnd('/') + "/");
+    c.DefaultRequestHeaders.Authorization = new("Bearer", llm.ApiKey);
+    c.Timeout = TimeSpan.FromSeconds(30);
+});
 builder.Services.AddHttpClient("meta", c => { c.BaseAddress = new Uri("https://graph.facebook.com/v19.0/"); c.Timeout = TimeSpan.FromSeconds(30); });
 
 builder.Services.AddSingleton<IMemoryCache>(new MemoryCache(new MemoryCacheOptions { SizeLimit = 2048 }));
-builder.Services.AddSingleton<OpenAiEmbeddingProvider>();
-builder.Services.AddSingleton<IEmbeddingProvider>(sp => new CachedEmbeddingProvider(sp.GetRequiredService<OpenAiEmbeddingProvider>(), sp.GetRequiredService<IMemoryCache>(), sp.GetRequiredService<ILogger<CachedEmbeddingProvider>>()));
+builder.Services.AddSingleton(sp => new ConfiguredEmbeddingProvider(sp.GetRequiredService<AiRuntimeConfiguration>(),sp.GetRequiredService<IAiUsageRecorder>(),"api"));
+builder.Services.AddSingleton(sp => new SqlEmbeddingGenerationStore(builder.Configuration.GetConnectionString("SqlServer")!));
+builder.Services.AddSingleton<IActiveKbVersionResolver>(sp => sp.GetRequiredService<SqlEmbeddingGenerationStore>());
+builder.Services.AddSingleton<IEmbeddingProvider>(sp => new CachedEmbeddingProvider(sp.GetRequiredService<ConfiguredEmbeddingProvider>(), sp.GetRequiredService<IMemoryCache>(), sp.GetRequiredService<ILogger<CachedEmbeddingProvider>>()));
+builder.Services.AddSingleton<IAiProviderTester>(sp => sp.GetRequiredService<AiProviderTester>());
 builder.Services.AddSingleton<IVectorStore, QdrantVectorStore>();
+builder.Services.AddSingleton(sp => new AiProviderTester(sp.GetRequiredService<AiRuntimeConfiguration>(),sp.GetRequiredService<IEmbeddingProvider>(),
+    sp.GetRequiredService<IAiUsageRecorder>(),builder.Configuration.GetConnectionString("SqlServer")!,"api"));
 builder.Services.AddSingleton<IRagRetriever, RagRetriever>();
 builder.Services.AddSingleton<KbDeployService>();
 builder.Services.AddSingleton<QdrantContactMemoryProvider>();
-builder.Services.AddSingleton<IContactMemoryProvider>(sp => new CachedContactMemoryProvider(sp.GetRequiredService<QdrantContactMemoryProvider>(), sp.GetRequiredService<IDistributedCache>(), sp.GetRequiredService<ILogger<CachedContactMemoryProvider>>()));
+builder.Services.AddSingleton<IContactMemoryProvider>(sp => sp.GetRequiredService<QdrantContactMemoryProvider>());
 
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o => { o.TokenValidationParameters = new TokenValidationParameters { ValidateIssuer = true, ValidateAudience = true, ValidateLifetime = true, ValidateIssuerSigningKey = true, ValidIssuer = jwtSettings.Issuer, ValidAudience = jwtSettings.Audience, IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.SigningKey)), ClockSkew = TimeSpan.FromSeconds(15) }; });
-builder.Services.AddAuthorization(o => o.AddPolicy("admin", p => p.RequireRole("Admin")));
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+{
+    o.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = jwtSettings.Issuer,
+        ValidAudience = jwtSettings.Audience,
+        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.SigningKey)),
+        ClockSkew = TimeSpan.FromSeconds(15)
+    };
+    o.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = async context =>
+        {
+            var principal = context.Principal!;
+            if (!Guid.TryParse(principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var userId) ||
+                !Guid.TryParse(principal.FindFirst("tenant_id")?.Value, out var tenantId))
+            {
+                context.Fail("Invalid session");
+                return;
+            }
+            context.HttpContext.RequestServices.GetRequiredService<TenantAccessor>().Set(tenantId);
+            var db = context.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+            var user = await db.Users.IgnoreQueryFilters().FirstOrDefaultAsync(u => u.Id == userId && u.TenantId == tenantId);
+            if (user is null || !user.IsActive ||
+                (user.MustChangePassword && !principal.HasClaim("password_change_required", "true")) ||
+                (user.SecurityStamp ?? string.Empty) != (principal.FindFirst("security_stamp")?.Value ?? string.Empty) ||
+                !await db.Tenants.IgnoreQueryFilters().AnyAsync(t => t.Id == tenantId && t.IsActive))
+                context.Fail("Invalid session");
+        },
+        OnMessageReceived = context =>
+        {
+            var accessToken = context.Request.Query["access_token"];
+            if (!string.IsNullOrEmpty(accessToken) && context.HttpContext.Request.Path.StartsWithSegments("/hubs"))
+                context.Token = accessToken;
+            return Task.CompletedTask;
+        }
+    };
+});
+builder.Services.AddAuthorization(o =>
+{
+    var staff = new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser().RequireRole("Admin", "Sale")
+        .RequireAssertion(c => !c.User.HasClaim("password_change_required", "true")).Build();
+    o.DefaultPolicy = staff;
+    o.AddPolicy("staff", staff);
+    o.AddPolicy("authenticated", p => p.RequireAuthenticatedUser());
+    o.AddPolicy("provider-admin", p => p.RequireAuthenticatedUser().RequireRole("Admin")
+        .RequireAssertion(c => !c.User.HasClaim("password_change_required", "true")));
+});
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(o => o.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "PharmaChat API", Version = "v1" }));
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins("http://localhost:3000", "http://localhost:3001", "http://localhost:3002").AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
 
 var app = builder.Build();
+if(commandMode) { Environment.ExitCode=await AiDeveloperCommands.RunAsync(app.Services,args); await app.DisposeAsync(); return; }
 
 if (!isTest)
 {
@@ -244,34 +315,20 @@ if (!isTest)
             await DatabaseMigrationRunner.MigrateAsync(db);
             var seeder = scope.ServiceProvider.GetRequiredService<SeedDataService>();
             await seeder.SeedAsync();
+            await scope.ServiceProvider.GetRequiredService<SqlUsageBudget>()
+                .ReconcileCurrentMonthAsync(DateOnly.FromDateTime(DateTime.UtcNow));
             Console.WriteLine("[API] DB seeded.");
             break;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[API] Seed attempt {attempt + 1} failed: {ex.Message}");
+            if (ex is InvalidOperationException || attempt == 9) throw;
             if (attempt < 9) await Task.Delay(3000);
         }
     }
 }
 
-// Ensure Qdrant collections exist
-if (!isTest)
-{
-    try
-    {
-        using var scope = app.Services.CreateScope();
-        var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
-        var embedder = scope.ServiceProvider.GetRequiredService<IEmbeddingProvider>();
-        await vectorStore.EnsureCollectionAsync("kb_versions", embedder.Dimension);
-        await vectorStore.EnsureCollectionAsync("contact_memories", embedder.Dimension);
-        Console.WriteLine("[API] Qdrant collections ensured.");
-    }
-    catch (Exception ex)
-    {
-        Console.WriteLine($"[API] Qdrant collection ensure failed: {ex.Message}");
-    }
-}
 
 app.UseCors();
 app.UseAuthentication();
@@ -288,6 +345,13 @@ app.MapChat();
 app.MapMeta();
 app.MapSelfLearning();
 app.MapCost();
+app.MapAiUsage();
+app.MapAiRuntime();
+app.MapBankSettings();
+app.MapOrders();
+app.MapPaymentImages();
+app.MapJobs();
+app.MapNotifications();
 app.MapHub<ChatHub>("/hubs/chat");
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 

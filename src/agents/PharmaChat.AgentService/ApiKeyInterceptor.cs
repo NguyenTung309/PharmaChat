@@ -15,7 +15,7 @@ public sealed class ApiKeyInterceptor : Interceptor
 
     public ApiKeyInterceptor(IConfiguration config, ILogger<ApiKeyInterceptor> logger)
     {
-        _expectedKey = config["Agent:ApiKey"] ?? string.Empty;
+        _expectedKey = config["Agent:ApiKey"] ?? config["AgentService:ApiKey"] ?? string.Empty;
         _logger = logger;
     }
 
@@ -23,6 +23,8 @@ public sealed class ApiKeyInterceptor : Interceptor
         TRequest request, ServerCallContext context,
         UnaryServerMethod<TRequest, TResponse> continuation)
     {
+        if(context.Method.EndsWith("/TestProvider",StringComparison.Ordinal) && string.IsNullOrWhiteSpace(_expectedKey))
+            throw new RpcException(new Status(StatusCode.Unauthenticated,"Internal provider tests require an API key."));
         if (!string.IsNullOrEmpty(_expectedKey))
         {
             var providedKey = context.RequestHeaders.GetValue("x-api-key");

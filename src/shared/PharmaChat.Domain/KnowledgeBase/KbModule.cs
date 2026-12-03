@@ -5,6 +5,7 @@ using PharmaChat.Domain.Common;
 public sealed class KbModule : BaseEntity, ITenantOwned
 {
     public Guid TenantId { get; private set; }
+    public Guid? ActiveVersionId { get; private set; }
     public string Code { get; private set; } = string.Empty;
     public string Name { get; private set; } = string.Empty;
     public string? Description { get; private set; }
@@ -40,6 +41,13 @@ public sealed class KbModule : BaseEntity, ITenantOwned
     {
         Status = "archived";
         SoftDelete();
+        Touch();
+    }
+
+    public void ActivateVersion(Guid versionId)
+    {
+        if(versionId==Guid.Empty) throw new ArgumentException("Version is required.");
+        ActiveVersionId=versionId;
         Touch();
     }
 }

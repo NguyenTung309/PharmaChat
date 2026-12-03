@@ -30,7 +30,7 @@ export default function UserManagement() {
   })
 
   const register = useMutation({
-    mutationFn: (data: { email: string; password: string; displayName: string; tenantSlug: string }) =>
+    mutationFn: (data: { email: string; password: string; displayName: string }) =>
       apiClient.post<RegisterResult>('/auth/register', data, { skipAuth: false }),
     onSuccess: (data) => {
       setSuccess(`Dang ky thanh cong: ${data.message} (ID: ${data.userId})`)
@@ -93,7 +93,7 @@ export default function UserManagement() {
           />
           <div className='flex gap-2'>
             <button
-              onClick={() => register.mutate({ email, password, displayName, tenantSlug: 'huyen-song-khoe' })}
+              onClick={() => register.mutate({ email, password, displayName })}
               disabled={!email || !password || !displayName || register.isPending}
               className='px-4 py-2 bg-green-500 text-white rounded-lg text-sm font-medium hover:bg-green-600 disabled:bg-gray-300'
             >

@@ -1,4 +1,6 @@
 using System.Data.Common;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace PharmaChat.Api.Persistence;
@@ -13,6 +15,8 @@ public static class DatabaseMigrationRunner
     public static async Task MigrateAsync(AppDbContext db, CancellationToken ct = default)
     {
         var conn = db.Database.GetDbConnection();
+        // SqlClient strips the password from ConnectionString after opening a connection.
+        var originalConnectionString = conn.ConnectionString;
         var wasClosed = conn.State == System.Data.ConnectionState.Closed;
 
         // Ensure database exists — connect to master briefly if needed
@@ -23,24 +27,30 @@ public static class DatabaseMigrationRunner
             if (conn.State != System.Data.ConnectionState.Open)
                 throw new InvalidOperationException("Cannot open DB connection");
         }
-        catch
+        catch (SqlException missingDatabase) when (missingDatabase.Number == 4060)
         {
             // Connection to target DB failed — likely DB doesn't exist yet.
             // Connect to master and create it.
             try
             {
-                var connStrBuilder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(conn.ConnectionString) { InitialCatalog = "master" };
+                var connStrBuilder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(originalConnectionString) { InitialCatalog = "master" };
                 using var masterConn = new Microsoft.Data.SqlClient.SqlConnection(connStrBuilder.ConnectionString);
                 await masterConn.OpenAsync(ct);
-                var dbName = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(conn.ConnectionString).InitialCatalog;
+                var dbName = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(originalConnectionString).InitialCatalog;
                 using var cmd = masterConn.CreateCommand();
-                cmd.CommandText = $"IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'{dbName}') CREATE DATABASE [{dbName}]";
+                cmd.CommandText = "IF DB_ID(@database) IS NULL CREATE DATABASE " +
+                    new SqlCommandBuilder().QuoteIdentifier(dbName);
+                cmd.Parameters.AddWithValue("@database", dbName);
                 await cmd.ExecuteNonQueryAsync(ct);
                 Console.WriteLine($"[API] Database '{dbName}' created.");
                 await masterConn.CloseAsync();
                 // Now open the real connection
                 if (wasClosed && conn.State != System.Data.ConnectionState.Open)
+                {
+                    // Discard the cached login failure for the previously missing database.
+                    SqlConnection.ClearPool((SqlConnection)conn);
                     await conn.OpenAsync(ct);
+                }
             }
             catch (Exception ex)
             {
@@ -70,9 +80,7 @@ public static class DatabaseMigrationRunner
                 .OrderBy(f => f)
                 .ToList();
 
-            // Bootstrap: databases previously created by EnsureCreated already have the
-            // schema but no history table rows — stamp scripts as applied instead of
-            // failing on CREATE TABLE for tables that already exist.
+            // Only known, verified baseline scripts may be adopted from legacy databases.
             var historyCount = Convert.ToInt32(await ScalarAsync(conn, "SELECT COUNT(*) FROM __applied_migrations", ct));
             if (historyCount == 0)
             {
@@ -80,19 +88,36 @@ public static class DatabaseMigrationRunner
                     "SELECT 1 FROM sys.tables WHERE name = 'tenants'", ct);
                 if (hasTenants is not null)
                 {
-                    Console.WriteLine("[API] Existing schema detected (pre-migration DB) — stamping migration history.");
-                    foreach (var file in scripts)
+                    var baseline = Path.Combine(migrationsDir, "0001_init.sql");
+                    var sql = await File.ReadAllTextAsync(baseline, ct);
+                    var tables = Regex.Matches(sql, @"^CREATE TABLE\s+(\w+)\s*\((.*?)^\);",
+                        RegexOptions.Multiline | RegexOptions.Singleline | RegexOptions.IgnoreCase);
+                    if (tables.Count == 0) throw new InvalidOperationException("Cannot verify legacy baseline schema.");
+                    foreach (Match table in tables)
                     {
-                        var name = Path.GetFileName(file);
-                        // 0002 adds contacts.external_id — only stamp if the column already exists.
-                        if (name.StartsWith("0002", StringComparison.Ordinal))
+                        foreach (Match column in Regex.Matches(table.Groups[2].Value,
+                            @"^\s*(\w+)\s+(?:UNIQUEIDENTIFIER|NVARCHAR|VARCHAR|BIT|INT|BIGINT|DECIMAL|DATETIMEOFFSET|FLOAT|VARBINARY)\b",
+                            RegexOptions.Multiline | RegexOptions.IgnoreCase))
                         {
-                            var col = await ScalarAsync(conn,
-                                "SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('contacts') AND name = 'external_id'", ct);
-                            if (col is null) continue;
+                            var exists = await ScalarAsync(conn, "SELECT COL_LENGTH(@table, @column)", ct,
+                                ("@table", (object)("dbo." + table.Groups[1].Value)),
+                                ("@column", (object)column.Groups[1].Value));
+                            if (exists is null or DBNull)
+                                throw new InvalidOperationException($"Incomplete legacy schema: {table.Groups[1].Value}.{column.Groups[1].Value}. Restore or repair the baseline before upgrading.");
                         }
+                    }
+                    await ExecAsync(conn, "INSERT INTO __applied_migrations (script_name) VALUES (@name)",
+                        ct, ("@name", (object)"0001_init.sql"));
+
+                    var contactColumn = await ScalarAsync(conn, "SELECT COL_LENGTH('dbo.contacts','external_id')", ct);
+                    if (contactColumn is not null and not DBNull)
+                    {
+                        var indexExists = await ScalarAsync(conn,
+                            "SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID('dbo.contacts') AND name='ix_contacts_tenant_external_id' AND is_unique=1", ct);
+                        if (indexExists is null)
+                            throw new InvalidOperationException("Incomplete legacy contacts migration: external_id unique index is missing.");
                         await ExecAsync(conn, "INSERT INTO __applied_migrations (script_name) VALUES (@name)",
-                            ct, ("@name", (object)name));
+                            ct, ("@name", (object)"0002_contact_external_id.sql"));
                     }
                 }
             }
@@ -107,14 +132,16 @@ public static class DatabaseMigrationRunner
 
                 Console.WriteLine($"[API] Applying migration: {fileName}");
                 var sql = await File.ReadAllTextAsync(file, ct);
+                await using var transaction = await conn.BeginTransactionAsync(ct);
                 foreach (var batch in SplitBatches(sql))
                 {
                     if (string.IsNullOrWhiteSpace(batch)) continue;
-                    await ExecAsync(conn, batch, ct);
+                    await ExecTransactionalAsync(conn, batch, ct, [], transaction);
                 }
 
-                await ExecAsync(conn, "INSERT INTO __applied_migrations (script_name) VALUES (@name)",
-                    ct, ("@name", (object)fileName));
+                await ExecTransactionalAsync(conn, "INSERT INTO __applied_migrations (script_name) VALUES (@name)",
+                    ct, [("@name", (object)fileName)], transaction);
+                await transaction.CommitAsync(ct);
             }
         }
         finally
@@ -148,11 +175,16 @@ public static class DatabaseMigrationRunner
         return batches;
     }
 
-    private static async Task ExecAsync(DbConnection conn, string sql, CancellationToken ct, params (string Name, object Value)[] pars)
+    private static Task ExecAsync(DbConnection conn, string sql, CancellationToken ct, params (string Name, object Value)[] pars)
+        => ExecTransactionalAsync(conn, sql, ct, pars, null);
+
+    private static async Task ExecTransactionalAsync(DbConnection conn, string sql, CancellationToken ct,
+        (string Name, object Value)[]? pars = null, DbTransaction? transaction = null)
     {
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
-        foreach (var (name, value) in pars)
+        cmd.Transaction = transaction;
+        foreach (var (name, value) in pars ?? [])
         {
             var p = cmd.CreateParameter();
             p.ParameterName = name;

@@ -11,7 +11,11 @@ public sealed record ChatAgentRequest(
     string? CustomSystemPrompt = null,
     IReadOnlyList<string>? ContactFacts = null,
     IReadOnlyList<string>? KbModuleCodes = null,
-    Guid? ContactId = null
+    Guid? ContactId = null,
+    Guid? MessageId = null,
+    Guid? JobId = null,
+    int AttemptNumber = 1,
+    SalesCartContext? Cart = null
 );
 
 public sealed record ChatTurn(string Role, string Content);

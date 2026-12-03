@@ -1,74 +1,59 @@
-import { useNavigate } from 'react-router-dom'
-import { MessageSquare, Users, ShoppingCart, BarChart3, Settings, LogOut, Bot, Shield } from 'lucide-react'
+import { useState } from 'react'
+import { Link, useLocation } from 'react-router-dom'
+import { BookOpen, DollarSign, LogOut, MessageSquare, Shield, Settings, ShoppingBag } from 'lucide-react'
 import { useAuthStore } from '../../stores/authStore'
+import { useLeaveAction } from '../../components/LeaveActionContext'
 
-const navItems = [
-  { icon: MessageSquare, label: 'Hoi thoai', href: '/' },
-  { icon: Users, label: 'Khach hang', href: '/contacts' },
-  { icon: ShoppingCart, label: 'San pham', href: '/products' },
-  { icon: BarChart3, label: 'Don hang', href: '/orders' },
-  { icon: Settings, label: 'Bao cao', href: '/reports' },
-]
-
-export default function Sidebar() {
-  const user = useAuthStore((s) => s.user)
-  const logout = useAuthStore((s) => s.logout)
-  const navigate = useNavigate()
-
-  const handleLogout = () => {
-    logout()
-    navigate('/login', { replace: true })
-  }
-
-  const initials = user?.displayName
-    ? user.displayName.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()
-    : 'U'
-
-  const isAdmin = user?.role === 'Admin'
+export default function Sidebar({ mobile = false, onNavigate }: { mobile?: boolean; onNavigate?: () => void }) {
+  const user = useAuthStore(s => s.user)
+  const logout = useAuthStore(s => s.logout)
+  const leave = useLeaveAction()
+  const [loggingOut, setLoggingOut] = useState(false)
+  const { pathname, search } = useLocation()
+  const tab = new URLSearchParams(search).get('tab') ?? 'kb'
+  const knowledgeTab = ['kb', 'self-learning'].includes(tab)
+  const expanded = mobile ? '' : 'md:hidden wide:block'
+  const items = [
+    { icon: ShoppingBag, label: 'Đơn hàng', href: '/orders', active: pathname === '/orders' || pathname.startsWith('/orders/') },
+    { icon: MessageSquare, label: 'Hội thoại', href: '/', active: pathname === '/' },
+    { icon: DollarSign, label: 'Chi phí AI', href: '/ai-costs', active: pathname === '/ai-costs' },
+    { icon: BookOpen, label: 'Kho tri thức', href: '/knowledge-base', active: pathname === '/knowledge-base' || (pathname.startsWith('/admin') && knowledgeTab) },
+    { icon: Settings, label: 'Cấu hình', href: '/settings?tab=llm', active: pathname === '/settings' },
+    ...(user?.role === 'Admin' ? [{ icon: Shield, label: 'Quản trị', href: '/admin?tab=meta', active: pathname.startsWith('/admin') && !knowledgeTab }] : []),
+  ]
+  const initials = user?.displayName.trim().split(/\s+/).map(part => part[0]).join('').slice(0, 2).toUpperCase() || 'U'
 
   return (
-    <aside className='w-60 bg-[#1a3a2a] flex flex-col h-screen'>
-      <div className='p-4 border-b border-[#2d5a42]'>
-        <div className='flex items-center gap-2'>
-          <div className='w-8 h-8 bg-green-500 rounded-lg flex items-center justify-center'>
-            <Bot size={20} className='text-white' />
-          </div>
-          <div>
-            <h1 className='text-white font-semibold text-sm'>Pharma AI</h1>
-            <p className='text-[#8fbc8f] text-xs'>AI Sales Assistant</p>
-          </div>
-        </div>
-      </div>
-      <nav className='flex-1 py-4'>
-        {navItems.map((item) => (
-          <a
-            key={item.href}
-            href={item.href}
-            className='flex items-center gap-3 px-4 py-2.5 text-sm text-[#8fbc8f] hover:bg-[#2d5a42] hover:text-white transition-colors'
-          >
-            <item.icon size={18} />
-            <span>{item.label}</span>
-          </a>
+    <aside className={`flex h-full min-h-0 flex-col bg-pharma-sidebar text-white ${mobile ? 'w-full' : 'w-18 wide:w-60'}`}>
+      <Link to='/' aria-label='Pharma AI — về Hội thoại' onClick={onNavigate}
+        className={`flex h-20 shrink-0 items-center gap-3 border-b border-white/10 px-4 ${mobile ? 'pr-14' : 'justify-center wide:justify-start'}`}>
+        <img src='/brand/pharma-ai-logo.svg' alt='' width='36' height='36' className='size-9 shrink-0' />
+        <span className={`min-w-0 ${expanded}`}>
+          <span className='block text-lg font-semibold leading-6'>Pharma AI</span>
+          <span className='block whitespace-nowrap text-[11px] leading-4 text-emerald-100'>AI Sales Assistant</span>
+        </span>
+      </Link>
+      <nav aria-label='Điều hướng chính' className='min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-5'>
+        {items.map(item => (
+          <Link key={item.href} to={item.href} aria-label={item.label} title={item.label}
+            aria-current={item.active ? 'page' : undefined} onClick={onNavigate}
+            className={`flex min-h-11 items-center gap-3 rounded-md border-l-2 px-3 text-sm font-medium transition-colors ${mobile ? '' : 'justify-center wide:justify-start'} ${item.active ? 'border-emerald-200 bg-white/12 text-white' : 'border-transparent text-emerald-50 hover:bg-white/8'}`}>
+            <item.icon size={20} className='shrink-0' aria-hidden='true' />
+            <span className={expanded}>{item.label}</span>
+          </Link>
         ))}
-        {isAdmin && (
-          <a
-            href='/admin'
-            className='flex items-center gap-3 px-4 py-2.5 text-sm text-yellow-400 hover:bg-[#2d5a42] hover:text-white transition-colors mt-2 border-t border-[#2d5a42] pt-4'
-          >
-            <Shield size={18} />
-            <span>Quan tri</span>
-          </a>
-        )}
       </nav>
-      <div className='p-4 border-t border-[#2d5a42]'>
-        <div className='flex items-center gap-3'>
-          <div className='w-9 h-9 bg-green-600 rounded-full flex items-center justify-center text-white text-sm font-medium'>{initials}</div>
-          <div className='flex-1 min-w-0'>
-            <p className='text-white text-sm font-medium truncate'>{user?.displayName || 'Nguoi dung'}</p>
-            <p className='text-[#8fbc8f] text-xs truncate'>{user?.role || 'Sale'}</p>
+      <div className='shrink-0 border-t border-white/10 px-3 py-4'>
+        <div className={`flex items-center gap-3 ${mobile ? '' : 'flex-col wide:flex-row'}`}>
+          <span className='flex size-9 shrink-0 items-center justify-center rounded-full bg-white/15 text-xs font-semibold' aria-hidden='true'>{initials}</span>
+          <div className={`min-w-0 flex-1 ${expanded}`}>
+            <p className='truncate text-sm font-medium' title={user?.displayName}>{user?.displayName}</p>
+            <p className='text-xs text-emerald-100'>{user?.role === 'Admin' ? 'Quản trị viên' : 'Nhân viên bán hàng'}</p>
           </div>
-          <button onClick={handleLogout} className='text-[#8fbc8f] hover:text-white transition-colors' title='Dang xuat'>
-            <LogOut size={16} />
+          <button type='button' aria-label='Đăng xuất' title='Đăng xuất' disabled={loggingOut}
+            className='flex size-11 shrink-0 items-center justify-center rounded-md text-emerald-50 hover:bg-white/10 disabled:opacity-50'
+            onClick={() => leave.confirm(() => { setLoggingOut(true); void logout() })}>
+            <LogOut size={18} />
           </button>
         </div>
       </div>

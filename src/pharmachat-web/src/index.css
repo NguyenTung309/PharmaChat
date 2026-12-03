@@ -1,1 +1,58 @@
 @import "tailwindcss";
+
+@font-face {
+  font-family: 'Be Vietnam Pro'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/fonts/BeVietnamPro-Regular.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Be Vietnam Pro'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('/fonts/BeVietnamPro-Medium.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Be Vietnam Pro'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('/fonts/BeVietnamPro-SemiBold.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Be Vietnam Pro'; font-style: normal; font-weight: 700; font-display: swap;
+  src: url('/fonts/BeVietnamPro-Bold.ttf') format('truetype');
+}
+
+@theme {
+  --breakpoint-wide: 90rem;
+  --font-sans: 'Be Vietnam Pro', ui-sans-serif, system-ui, sans-serif;
+  --color-pharma-primary: #16805b;
+  --color-pharma-sidebar: #126b4d;
+  --color-pharma-pressed: #0f543c;
+  --color-pharma-tint: #e8f5ef;
+  --color-pharma-canvas: #f8fafc;
+  --color-pharma-surface: #ffffff;
+  --color-pharma-border: #e5e7eb;
+  --color-pharma-divider: #f1f5f9;
+  --color-pharma-text: #1f2937;
+  --color-pharma-secondary: #64748b;
+  --color-pharma-placeholder: #94a3b8;
+  --color-pharma-memory: #eff4ff;
+  --color-pharma-warning: #b45309;
+  --color-pharma-warning-tint: #fef3c7;
+  --color-pharma-error: #dc2626;
+  --color-pharma-error-tint: #fee2e2;
+  --color-pharma-neutral: #475569;
+  --color-green-50: #f0f8f4;
+  --color-green-100: #e8f5ef;
+  --color-green-500: #16805b;
+  --color-green-600: #126b4d;
+  --color-green-700: #0f543c;
+}
+
+@layer base {
+  body { margin: 0; font-family: var(--font-sans); font-size: 14px; line-height: 22px; color: var(--color-pharma-text); background: var(--color-pharma-canvas); }
+  button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+  button:not(:disabled), a { cursor: pointer; }
+  :is(button, a, input, select, textarea):focus-visible { outline: 2px solid var(--color-pharma-primary); outline-offset: 3px; }
+  .bg-pharma-sidebar :is(button, a):focus-visible { outline-color: white; }
+  button:disabled { cursor: not-allowed; }
+  @media (max-width: 767px) { button, input, select { min-height: 44px; } }
+}
+
+.skip-link { position: fixed; left: 12px; top: -60px; z-index: 100; padding: 10px 16px; border-radius: 6px; background: white; color: #0f543c; }
+.skip-link:focus { top: 12px; }

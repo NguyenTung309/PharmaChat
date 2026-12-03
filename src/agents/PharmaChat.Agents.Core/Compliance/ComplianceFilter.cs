@@ -42,10 +42,6 @@ public sealed partial class ComplianceFilter
         @"|huyet\s+ap\s+cao|co\s+giat|liet\s+diem\s*ngon)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static readonly Regex WhitelistInputPattern = new(
-        "khong\\s+tac\\s+dung\\s+phu",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
     private static readonly Regex CureClaimPattern = new(
         @"(?:dam\s+bao\s+chua\s+benh|chua\s+khoi\s+benh|chua\s+duoc\s+benh|khoi\s+benh\s+hoan\s+toan)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -75,9 +71,6 @@ public sealed partial class ComplianceFilter
 
         // Strip diacritics so "thuốc kê đơn" matches "thuoc ke don" and vice versa
         var normalized = VietnameseNormalizer.Normalize(text);
-
-        if (WhitelistInputPattern.IsMatch(normalized))
-            return new ComplianceResult(ComplianceStatus.Allowed);
 
         if (RxPattern.IsMatch(normalized) || RxDrugPattern.IsMatch(normalized))
         {

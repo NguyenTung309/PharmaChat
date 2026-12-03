@@ -15,7 +15,8 @@ public sealed record ChatAgentReply(
     string? Language = null,
     bool ToxicityBlocked = false,
     bool SpamFlagged = false,
-    bool Escalate = false
+    bool Escalate = false,
+    SalesAction? SalesAction = null
 );
 
 public sealed record ChatAgentStreamChunk(string Text, bool Final, ChatAgentReply? Reply = null);

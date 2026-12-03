@@ -388,7 +388,7 @@ public sealed class MetaService
         // Called by the anonymous webhook before the tenant is known — the page's
         // TenantId determines which tenant the event belongs to.
         return await _db.MetaAssets.IgnoreQueryFilters()
-            .FirstOrDefaultAsync(a => a.ExternalId == externalId && a.AssetType == "page" && a.IsActive, ct);
+            .SingleOrDefaultAsync(a => a.ExternalId == externalId && a.AssetType == "page" && a.IsActive, ct);
     }
 
     public async Task DisconnectAsync(Guid tenantId, CancellationToken ct)
@@ -405,43 +405,56 @@ public sealed class MetaService
 
     // --- Outbound: Send Message via Graph API ---
 
-    public async Task<string?> SendMessageAsync(string pageAccessToken, string recipientPsid, string text, CancellationToken ct = default)
+    public Task<MetaSendResult> SendMessageAsync(string pageAccessToken, string recipientPsid, string text, CancellationToken ct = default) =>
+        SendAsync(pageAccessToken, recipientPsid, new { text }, ct);
+
+    public Task<MetaSendResult> SendImageAsync(string pageAccessToken, string recipientPsid, Uri trustedImageUri, CancellationToken ct = default)
+    {
+        ValidateImageUri(trustedImageUri);
+        return SendAsync(pageAccessToken, recipientPsid, new { attachment = new { type = "image", payload = new { url = trustedImageUri.AbsoluteUri } } }, ct);
+    }
+
+    internal static void ValidateImageUri(Uri trustedImageUri)
+    {
+        if (!trustedImageUri.IsAbsoluteUri || (trustedImageUri.Scheme != "https" && !(trustedImageUri.Scheme == "http" && trustedImageUri.IsLoopback)) ||
+            !string.IsNullOrEmpty(trustedImageUri.UserInfo) || !string.IsNullOrEmpty(trustedImageUri.Fragment)) throw new ArgumentException("Invalid image transport.");
+    }
+
+    private async Task<MetaSendResult> SendAsync(string pageAccessToken, string recipientPsid, object message, CancellationToken ct)
     {
         var client = _httpFactory.CreateClient("meta");
-        var url = $"{GraphApiBase}/me/messages";
-
-        var body = new
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{GraphApiBase}/me/messages")
         {
-            recipient = new { id = recipientPsid },
-            message = new { text }
+            Content = JsonContent.Create(new { recipient = new { id = recipientPsid }, message })
         };
-
-        var req = new HttpRequestMessage(HttpMethod.Post, url)
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", pageAccessToken);
+        try
         {
-            Content = JsonContent.Create(body)
-        };
-        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", pageAccessToken);
-        var response = await client.SendAsync(req, ct);
-
-        if (response.IsSuccessStatusCode)
-        {
-            var result = await response.Content.ReadFromJsonAsync<FBSendMessageResp>(ct);
-            return result?.MessageId;
+            using var response = await client.SendAsync(request, ct);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (json.RootElement.ValueKind != JsonValueKind.Object) return new("delivery_unknown");
+            if (response.IsSuccessStatusCode)
+            {
+                if (json.RootElement.TryGetProperty("message_id", out var id) && id.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(id.GetString()) && id.GetString()!.Length <= 256)
+                    return new("sent", id.GetString());
+                return new("delivery_unknown");
+            }
+            // Only a structured Graph rejection proves the message was rejected.
+            if (!json.RootElement.TryGetProperty("error", out var error) || error.ValueKind != JsonValueKind.Object)
+                return new("delivery_unknown");
+            var transient = response.StatusCode == HttpStatusCode.TooManyRequests ||
+                (int)response.StatusCode >= 500 || (error.TryGetProperty("is_transient", out var flag) && flag.ValueKind == JsonValueKind.True);
+            var code = error.TryGetProperty("code", out var errorCode) && errorCode.ValueKind == JsonValueKind.Number && errorCode.TryGetInt32(out var parsedCode) ? parsedCode : 0;
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden || code is 10 or 100 or 102 or 190 or 200)
+                transient = false;
+            var delay = response.Headers.RetryAfter?.Delta ?? (response.Headers.RetryAfter?.Date - DateTimeOffset.UtcNow);
+            return new(transient ? "retry" : "failed", RetryAfter: delay);
         }
-
-        var error = await response.Content.ReadAsStringAsync(ct);
-        var statusCode = (int)response.StatusCode;
-
-        // Transient errors (429, 5xx) — throw so OutboundConsumer retries via MassTransit
-        if (response.StatusCode == HttpStatusCode.TooManyRequests || statusCode >= 500)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
-            _logger.LogWarning("Meta Send API transient error {StatusCode}: {Error}", statusCode, ExtractGraphError(error));
-            throw new MetaSendException(statusCode, error);
+            return new("delivery_unknown");
         }
-
-        // Client errors (400, 401, 403) — do NOT retry
-        _logger.LogWarning("Meta Send API client error {StatusCode}: {Error}", statusCode, ExtractGraphError(error));
-        return null;
     }
 
     // --- Encryption ---
@@ -496,16 +509,4 @@ public sealed class MetaService
     internal sealed class FBSendMessageResp { [JsonPropertyName("message_id")] public string MessageId { get; set; } = ""; }
 }
 
-// Exception for transient Meta API errors (429, 5xx) — enables retry in OutboundConsumer via MassTransit
-public sealed class MetaSendException : Exception
-{
-    public int StatusCode { get; }
-    public string ResponseBody { get; }
-
-    public MetaSendException(int statusCode, string responseBody)
-        : base($"Meta Send API returned {statusCode}")
-    {
-        StatusCode = statusCode;
-        ResponseBody = responseBody;
-    }
-}
+public sealed record MetaSendResult(string Status, string? ProviderMessageId = null, TimeSpan? RetryAfter = null);

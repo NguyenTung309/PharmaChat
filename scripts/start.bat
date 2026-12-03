@@ -28,45 +28,43 @@ if %errorlevel% neq 0 (
 )
 echo  [v] Docker san sang.
 
-:: --- 2. CHECK / CREATE .env ------------------------------------------------
+:: --- 2. LOCATE .env --------------------------------------------------------
 echo.
 echo  [2/6] Kiem tra .env...
-if exist ".env" (
-    echo  [v] .env da co san.
-    goto :env_done
-)
-echo  [!] Chua co .env - dang tao voi gia tri dev mac dinh...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$k = [Convert]::ToBase64String((1..48 | ForEach-Object {[byte](Get-Random -Max 256)})); $s = @('SA_PASSWORD=PharmaChat2024!Strong','REDIS_PASSWORD=','RABBITMQ_USER=guest','RABBITMQ_PASS=guest',('JWT_SIGNING_KEY=' + $k),'EMBEDDING_API_KEY=dummy','EMBEDDING_BASE_URL=https://api.openai.com/v1','EMBEDDING_MODEL=text-embedding-3-large','LLM_API_KEY=dummy','LLM_BASE_URL=https://api.vilao.ai/v1','LLM_MODEL=occ/claude-fable-5-1','META_APP_ID=','META_APP_SECRET=','META_WEBHOOK_VERIFY_TOKEN=test_verify_token','META_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef','AGENT_API_KEY=','OPENAI_API_KEY=dummy','OPENAI_BASE_URL=https://api.openai.com/v1'); $s | Set-Content -Path '.env' -Encoding UTF8 -Force"
-if exist ".env" (
-    echo  [v] Da tao .env.
-) else (
-    echo  [X] Tao .env that bai - tao thu cong tu .env.example
+set "PHARMACHAT_ENV_FILE=%CD%\.env"
+if not exist "%PHARMACHAT_ENV_FILE%" set "PHARMACHAT_ENV_FILE=%~dp0..\..\..\.env"
+if not exist "%PHARMACHAT_ENV_FILE%" (
+    echo  [X] Thieu .env. Cau hinh tu .env.example truoc khi khoi dong.
     goto :pause_exit
 )
-:env_done
+set "COMPOSE_ENV_FILES=%PHARMACHAT_ENV_FILE%"
+echo  [v] Da tim thay .env.
+
+:: First startup requires a password of at least 12 characters in SEED_ADMIN_PASSWORD.
+for /f "tokens=1,* delims==" %%A in ('findstr /b "SEED_ADMIN_PASSWORD=" "%PHARMACHAT_ENV_FILE%"') do set "Seed__AdminPassword=%%B"
 
 :: Load JWT_SIGNING_KEY into env (appsettings placeholder triggers startup throw otherwise)
-for /f "tokens=1,* delims==" %%A in ('findstr /b "JWT_SIGNING_KEY=" .env') do set "Jwt__SigningKey=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "JWT_SIGNING_KEY=" "%PHARMACHAT_ENV_FILE%"') do set "Jwt__SigningKey=%%B"
 :: Load Meta webhook verify token — dotnet run does NOT read .env, only env vars.
 :: Without this, MetaEndpoints.VerifyWebhookAsync compares against "" and Facebook verify fails.
-for /f "tokens=1,* delims==" %%A in ('findstr /b "META_WEBHOOK_VERIFY_TOKEN=" .env') do set "Meta__WebhookVerifyToken=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "META_WEBHOOK_VERIFY_TOKEN=" "%PHARMACHAT_ENV_FILE%"') do set "Meta__WebhookVerifyToken=%%B"
 :: Meta app credentials — MetaService reads these from IConfiguration, never from
 :: the meta_configs table (SaveConfigAsync writes to DB but no reader exists).
-for /f "tokens=1,* delims==" %%A in ('findstr /b "META_APP_ID=" .env') do set "Meta__AppId=%%B"
-for /f "tokens=1,* delims==" %%A in ('findstr /b "META_APP_SECRET=" .env') do set "Meta__AppSecret=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "META_APP_ID=" "%PHARMACHAT_ENV_FILE%"') do set "Meta__AppId=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "META_APP_SECRET=" "%PHARMACHAT_ENV_FILE%"') do set "Meta__AppSecret=%%B"
 :: EncryptToken throws immediately if empty — needed on the first OAuth exchange.
-for /f "tokens=1,* delims==" %%A in ('findstr /b "META_ENCRYPTION_KEY=" .env') do set "Meta__EncryptionKey=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "META_ENCRYPTION_KEY=" "%PHARMACHAT_ENV_FILE%"') do set "Meta__EncryptionKey=%%B"
 set "ASPNETCORE_ENVIRONMENT=Development"
 
 :: --- 3. START DOCKER INFRASTRUCTURE ----------------------------------------
 echo.
 echo  [3/6] Khoi dong Docker infrastructure...
-docker compose up -d redis qdrant rabbitmq
+docker compose up -d qdrant
 if %errorlevel% neq 0 (
     echo  [X] Docker compose that bai! Kiem tra Docker.
     goto :pause_exit
 )
-echo  [v] Redis, Qdrant, RabbitMQ da khoi dong (SQL Server: local Windows Auth).
+echo  [v] Qdrant da khoi dong (SQL Server: local Windows Auth).
 
 :: --- 4. WAIT FOR LOCAL SQL SERVER ------------------------------------------
 echo.
@@ -240,11 +238,11 @@ echo    Frontend:  http://localhost:3001
 echo    API:       http://localhost:5000
 echo    Swagger:   http://localhost:5000/swagger
 echo    Agent:     gRPC localhost:5001
-echo    RabbitMQ:  http://localhost:15672 (guest/guest)
+echo    Qdrant:    http://localhost:6333/dashboard
 echo.
 echo    Meta webhook:  chay lai  .\scripts\tunnel.ps1  de lay URL + Verify Token
 echo.
-echo    Login:  admin@huyensongkhoe.com / admin123
+echo    Login:  admin@huyensongkhoe.com / mat khau bootstrap ban da cau hinh
 echo.
 echo  ============================================
 echo    Dong: chay scripts\stop.bat hoac dong truc tiep cac cua so

@@ -1,93 +1,33 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
-
 namespace PharmaChat.Infrastructure.Rag;
 
-/// <summary>
-/// Decorator: cache embedding results in-memory.
-/// Key: SHA256(query text)[0..16], TTL: 5 minutes, MaxEntries: 2048.
-/// Prevents cache stampede via Lazy per-key deduplication.
-/// </summary>
-public sealed class CachedEmbeddingProvider : IEmbeddingProvider
+public sealed class CachedEmbeddingProvider(IEmbeddingProvider inner, IMemoryCache cache,
+    ILogger<CachedEmbeddingProvider> logger) : IEmbeddingProvider
 {
-    private readonly IEmbeddingProvider _inner;
-    private readonly IMemoryCache _cache;
-    private readonly ILogger<CachedEmbeddingProvider> _logger;
-    private readonly ConcurrentDictionary<string, byte> _cacheKeys = new();
-    private readonly ConcurrentDictionary<string, Lazy<Task<ReadOnlyMemory<float>>>> _inflight = new();
-
-    private const int MaxEntries = 2048;
-    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-
-    public int Dimension => _inner.Dimension;
-
-    public CachedEmbeddingProvider(
-        IEmbeddingProvider inner,
-        IMemoryCache cache,
-        ILogger<CachedEmbeddingProvider> logger)
+    private readonly ConcurrentDictionary<string, Lazy<Task<EmbeddingResult>>> _inflight = new();
+    public async Task<EmbeddingResult> EmbedAsync(EmbeddingRequest request, CancellationToken ct = default)
     {
-        _inner = inner;
-        _cache = cache;
-        _logger = logger;
+        var key = $"embedding:{request.Context.TenantId:N}:{request.Generation.GenerationId:N}:{request.Generation.ConfigRevision}:{EmbeddingIdentity.Hash(request.Text)}";
+        if (request.Context.Purpose == "provider_test") return await inner.EmbedAsync(request, ct);
+        if (cache.TryGetValue(key, out EmbeddingResult? hit)) return hit! with { CacheHit = true, AttemptId = null };
+        var pending = new Lazy<Task<EmbeddingResult>>(async () =>
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var result = await inner.EmbedAsync(request, timeout.Token);
+            cache.Set(key, result, new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5), Size = 1 });
+            logger.LogDebug("Embedding cached for tenant {TenantId}, generation {GenerationId}", request.Context.TenantId, request.Generation.GenerationId);
+            return result;
+        });
+        var owner = _inflight.GetOrAdd(key, pending);
+        if (ReferenceEquals(owner, pending)) _ = RemoveWhenFinishedAsync(key, owner);
+        var value = await owner.Value.WaitAsync(ct);
+        return ReferenceEquals(owner, pending) ? value : value with { CacheHit = true, AttemptId = null };
     }
-
-    public async Task<ReadOnlyMemory<float>> EmbedAsync(string text, CancellationToken ct = default)
+    private async Task RemoveWhenFinishedAsync(string key, Lazy<Task<EmbeddingResult>> owner)
     {
-        var cacheKey = ComputeCacheKey(text);
-
-        if (_cache.TryGetValue(cacheKey, out ReadOnlyMemory<float> cached))
-        {
-            _logger.LogDebug("Embedding cache HIT for {TextPreview}", text[..Math.Min(40, text.Length)]);
-            return cached;
-        }
-
-        // Stampede protection: only one in-flight request per unique key
-        var lazy = _inflight.GetOrAdd(cacheKey,
-            _ => new Lazy<Task<ReadOnlyMemory<float>>>(
-                () => ComputeAndCacheAsync(text, cacheKey, ct)));
-
-        try
-        {
-            return await lazy.Value.ConfigureAwait(false);
-        }
-        finally
-        {
-            _inflight.TryRemove(cacheKey, out _);
-        }
-    }
-
-    private async Task<ReadOnlyMemory<float>> ComputeAndCacheAsync(string text, string cacheKey, CancellationToken ct)
-    {
-        var result = await _inner.EmbedAsync(text, ct).ConfigureAwait(false);
-
-        if (_cacheKeys.Count >= MaxEntries)
-        {
-            var evictKey = _cacheKeys.Keys.FirstOrDefault();
-            if (evictKey is not null)
-            {
-                _cacheKeys.TryRemove(evictKey, out _);
-                _cache.Remove(evictKey);
-            }
-        }
-
-        var cacheEntryOptions = new MemoryCacheEntryOptions
-        {
-            AbsoluteExpirationRelativeToNow = CacheTtl,
-            Size = 1
-        };
-        _cache.Set(cacheKey, result, cacheEntryOptions);
-        _cacheKeys.TryAdd(cacheKey, 0);
-
-        _logger.LogDebug("Embedding cache SET for {TextPreview}", text[..Math.Min(40, text.Length)]);
-        return result;
-    }
-
-    private static string ComputeCacheKey(string text)
-    {
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(hash.AsSpan(0, 16));
+        try { await owner.Value; } catch { }
+        finally { _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<EmbeddingResult>>>(key, owner)); }
     }
 }

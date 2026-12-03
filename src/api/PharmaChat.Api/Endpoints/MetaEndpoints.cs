@@ -302,280 +302,59 @@ public static class MetaEndpoints
     }
 
     private static async Task<IResult> HandleWebhookAsync(
-        HttpContext http,
-        IConfiguration config,
-        IServiceScopeFactory scopeFactory,
-        ILogger<Program> logger)
+        HttpContext http, IConfiguration config, IServiceScopeFactory scopes, ILogger<Program> logger)
     {
-        logger.LogInformation("Meta webhook POST received from {RemoteIp}", http.Connection.RemoteIpAddress);
-
-        // 1. HMAC-SHA256 verification — required (TODO#4)
-        var appSecret = config["Meta:AppSecret"] ?? "";
-        if (string.IsNullOrEmpty(appSecret))
+        var secret = config["Meta:AppSecret"];
+        var signature = http.Request.Headers["X-Hub-Signature-256"].FirstOrDefault();
+        if (string.IsNullOrEmpty(secret) || string.IsNullOrEmpty(signature)) return Results.Unauthorized();
+        // Bound the anonymous body before buffering; HMAC verifies the exact received bytes.
+        using var body = new MemoryStream();
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await http.Request.Body.ReadAsync(buffer, http.RequestAborted)) > 0)
         {
-            logger.LogWarning("Meta:AppSecret not configured — rejecting webhook");
+            if (body.Length + count > 1048576) return Results.StatusCode(413);
+            body.Write(buffer, 0, count);
+        }
+        var bytes = body.ToArray();
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        var expected = "sha256=" + Convert.ToHexString(hmac.ComputeHash(bytes)).ToLowerInvariant();
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(signature)))
             return Results.Unauthorized();
-        }
-
-        var sigHeader = http.Request.Headers["X-Hub-Signature-256"].FirstOrDefault();
-        if (string.IsNullOrEmpty(sigHeader))
-        {
-            logger.LogWarning("Meta webhook missing X-Hub-Signature-256 header — rejecting");
-            return Results.Unauthorized();
-        }
-
-        http.Request.EnableBuffering();
-        using var reader = new StreamReader(http.Request.Body, leaveOpen: true);
-        var bodyStr = await reader.ReadToEndAsync();
-        http.Request.Body.Position = 0;
-
-        {
-            var key = Encoding.UTF8.GetBytes(appSecret);
-            var message = Encoding.UTF8.GetBytes(bodyStr);
-            using var hmac = new HMACSHA256(key);
-            var expected = "sha256=" + Convert.ToHexString(hmac.ComputeHash(message)).ToLowerInvariant();
-            if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(sigHeader)))
-            {
-                logger.LogWarning("Meta webhook HMAC-SHA256 signature mismatch — rejecting. " +
-                    "Expected prefix: {ExpectedPrefix}..., Got prefix: {GotPrefix}..., " +
-                    "AppSecret length: {SecretLen}",
-                    expected.Length > 20 ? expected[..20] : expected,
-                    sigHeader.Length > 20 ? sigHeader[..20] : sigHeader,
-                    appSecret.Length);
-                return Results.Unauthorized();
-            }
-        }
-
-        logger.LogInformation("Meta webhook HMAC verified OK, payload size: {Size} bytes", bodyStr.Length);
-
-        // 2. Parse webhook payload
         MetaWebhookPayload? webhook;
+        try { webhook = JsonSerializer.Deserialize<MetaWebhookPayload>(bytes, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }); }
+        catch (JsonException) { return Results.BadRequest(new MetaErrorResponse("Invalid JSON")); }
+        if (webhook?.Object != "page" || webhook.Entry is null) return Results.Ok(new { status = "ignored" });
         try
         {
-            webhook = JsonSerializer.Deserialize<MetaWebhookPayload>(bodyStr, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-        }
-        catch (JsonException ex)
-        {
-            logger.LogWarning(ex, "Failed to parse Meta webhook payload");
-            return Results.BadRequest(new MetaErrorResponse("Invalid JSON"));
-        }
-
-        if (webhook is null || webhook.Object != "page" || webhook.Entry is null)
-        {
-            logger.LogInformation("Meta webhook ignored: object={Object}, entry count={EntryCount}",
-                webhook?.Object ?? "(null)", webhook?.Entry?.Count ?? 0);
-            return Results.Ok(new { status = "ignored" });
-        }
-
-        logger.LogInformation("Meta webhook: object=page, {EntryCount} entries", webhook.Entry.Count);
-
-        // 3. Process each event in its own DI scope (fire-and-forget to stay under
-        //    the 20s webhook timeout).  The webhook request itself is anonymous, so
-        //    the tenant is only known after the page lookup — each scope sets its own
-        //    TenantAccessor before resolving tenant-scoped services.  This also fixes
-        //    the previous use of the request scope after the request had completed.
-        var eventCount = 0;
-        foreach (var entry in webhook.Entry)
-        {
-            if (entry.Messaging is null)
+            foreach (var entry in webhook.Entry)
             {
-                logger.LogDebug("Meta webhook entry {EntryId} has no messaging events (feed-only?)", entry.Id);
-                continue;
-            }
-
-            logger.LogInformation("Meta webhook entry {EntryId}: {EventCount} messaging events", entry.Id, entry.Messaging.Count);
-
-            foreach (var evt in entry.Messaging)
-            {
-                eventCount++;
-                logger.LogInformation("Processing messaging event from sender={SenderId}, hasMessage={HasMsg}, hasPostback={HasPb}",
-                    evt.Sender?.Id ?? "(null)", evt.Message is not null, evt.Postback is not null);
-                _ = ProcessMessagingEventAsync(evt, entry.Id, scopeFactory, logger);
+                if (entry is null || string.IsNullOrWhiteSpace(entry.Id) || entry.Messaging is null) continue;
+                MetaAsset? page;
+                await using (var lookup = scopes.CreateAsyncScope())
+                    page = await lookup.ServiceProvider.GetRequiredService<MetaService>().GetPageByExternalIdAsync(entry.Id, http.RequestAborted);
+                if (page is null) continue;
+                foreach (var evt in entry.Messaging)
+                {
+                    if (evt is null || evt.Message?.IsEcho == true || evt.Recipient?.Id != entry.Id ||
+                        string.IsNullOrWhiteSpace(evt.Sender?.Id) || evt.Sender.Id == entry.Id) continue;
+                    var text = evt.Message?.Text ?? evt.Postback?.Payload;
+                    var mid = evt.Message?.Mid ?? evt.Postback?.Mid;
+                    if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(mid)) continue;
+                    await using var scope = scopes.CreateAsyncScope();
+                    scope.ServiceProvider.GetRequiredService<TenantAccessor>().Set(page.TenantId);
+                    await scope.ServiceProvider.GetRequiredService<DurableMessageService>()
+                        .ReceiveAsync(page.TenantId, entry.Id, evt.Sender.Id, mid, text, http.RequestAborted);
+                }
             }
         }
-
-        logger.LogInformation("Meta webhook dispatched {EventCount} messaging events for background processing", eventCount);
+        catch (ArgumentException) { return Results.BadRequest(new MetaErrorResponse("Invalid message")); }
+        catch (Exception) when (!http.RequestAborted.IsCancellationRequested)
+        {
+            logger.LogWarning("Webhook persistence unavailable; returning failure so Meta can retry");
+            return Results.StatusCode(503);
+        }
         return Results.Ok(new { status = "received" });
-    }
-
-    private static async Task ProcessMessagingEventAsync(
-        MetaMessagingEvent evt,
-        string pageId,
-        IServiceScopeFactory scopeFactory,
-        ILogger logger)
-    {
-        try
-        {
-            // Cross-tenant lookup: page's external id determines which tenant owns the
-            // event. This MUST happen in its own scope: AppDbContext reads
-            // TenantAccessor.TenantId in its constructor and bakes it into the global
-            // query filter, so resolving MetaService here would freeze the tenant at
-            // Guid.Empty for the rest of this scope — every later query would miss the
-            // existing rows and re-insert them, hitting the unique indexes.
-            MetaAsset? page;
-            using (var lookupScope = scopeFactory.CreateScope())
-            {
-                page = await lookupScope.ServiceProvider
-                    .GetRequiredService<MetaService>()
-                    .GetPageByExternalIdAsync(pageId, CancellationToken.None);
-                if (page is null)
-                {
-                    logger.LogWarning("Webhook for unknown page {PageId}", pageId);
-                    return;
-                }
-            }
-
-            using var scope = scopeFactory.CreateScope();
-            var sp = scope.ServiceProvider;
-
-            // Scope the tenant BEFORE resolving anything that constructs an AppDbContext.
-            sp.GetRequiredService<TenantAccessor>().Set(page.TenantId);
-
-            var metaService = sp.GetRequiredService<MetaService>();
-            var chatService = sp.GetRequiredService<ChatService>();
-            var agentClient = sp.GetRequiredService<AgentGrpcClient>();
-            var outboundPublisher = sp.GetRequiredService<OutboundPublisher>();
-            var hubContext = sp.GetRequiredService<IHubContext<ChatHub>>();
-
-            var senderId = evt.Sender?.Id;
-            var text = evt.Message?.Text ?? evt.Postback?.Payload;
-            if (string.IsNullOrEmpty(senderId) || string.IsNullOrEmpty(text))
-                return;
-
-            // 4. Save inbound message
-            var result = await chatService.ReceiveInboundMessageAsync(
-                page.TenantId, "messenger", senderId, senderId, text);
-
-            if (result.IsError)
-            {
-                logger.LogWarning("Failed to save inbound message: {Error}", result.Error);
-                return;
-            }
-
-            var inbound = result.Value!;
-
-            // 5. Broadcast inbound to sale UI via SignalR (conversation group)
-            await hubContext.Clients.Group($"conversation:{inbound.ConversationId}").SendAsync("ReceiveMessage", new
-            {
-                conversationId = inbound.ConversationId,
-                messageId = inbound.Message.Id,
-                content = inbound.Message.Content,
-                senderType = "contact",
-                timestamp = inbound.Message.SentAt
-            });
-
-            // 6. Call AI Agent via gRPC
-            await hubContext.Clients.Group($"conversation:{inbound.ConversationId}").SendAsync("TypingIndicator", new
-            {
-                conversationId = inbound.ConversationId,
-                typingUser = "AI"
-            });
-
-            // Load existing memory facts from SQL (not Qdrant): Qdrant's contact_memories
-            // collection has no upsert path yet, and SQL already holds every fact.
-            IReadOnlyList<string>? contactFacts = null;
-            try
-            {
-                contactFacts = await chatService.LoadContactFactsAsync(inbound.ContactId, CancellationToken.None);
-            }
-            catch (Exception factEx)
-            {
-                logger.LogWarning(factEx, "Failed to load contact facts for {ContactId}", inbound.ContactId);
-            }
-
-            var agentRequest = new ChatAgentRequest(
-                TenantId: page.TenantId,
-                ConversationId: inbound.ConversationId,
-                ContactId: inbound.ContactId,
-                KbModuleCode: null,
-                UserText: text,
-                History: [],
-                SourcePlatform: "messenger",
-                SenderHandle: senderId,
-                ContactFacts: contactFacts is { Count: > 0 } ? contactFacts : null);
-
-            var agentReply = await agentClient.ReplyAsync(agentRequest, CancellationToken.None);
-
-            // 6.5 Log compliance events (block/escalate) for audit trail.
-            // Only log actual compliance rule codes — skip cost_cap, exception, toxicity
-            // blocks that aren't compliance-related.
-            if (agentReply.Blocked || agentReply.Escalate)
-            {
-                var ruleCode = agentReply.BlockReason ?? (agentReply.Escalate ? "SEVERITY_ESCALATED" : "UNKNOWN");
-                var isComplianceRule = ruleCode is "RX_BLOCKED" or "SEVERITY_ESCALATED" or "CURE_CLAIM_BLOCKED"
-                    || ruleCode.StartsWith("toxicity", StringComparison.OrdinalIgnoreCase);
-                if (isComplianceRule)
-                {
-                    var action = agentReply.Escalate ? "escalate" : "block";
-                    await chatService.LogComplianceAsync(
-                        page.TenantId,
-                        inbound.ConversationId,
-                        ruleCode,
-                        action,
-                        inbound.Message.Id);
-                }
-            }
-
-            // 7. Save AI reply
-            var replyResult = await chatService.SendAiReplyAsync(inbound.ConversationId, agentReply.Text);
-            if (replyResult.IsError) return;
-
-            // 7.1 Save contact memory from user message
-            if (inbound.ConversationId != Guid.Empty)
-            {
-                try
-                {
-                    await chatService.SaveContactMemoryAsync(
-                        page.TenantId,
-                        inbound.ContactId, // real per-user contact ID, not tenant-wide
-                        "conversation",
-                        $"[{DateTimeOffset.UtcNow:HH:mm}] KH: {text} | AI: {agentReply.Text}");
-                }
-                catch (Exception memEx)
-                {
-                    logger.LogWarning(memEx, "Failed to save contact memory for {SenderId}", senderId);
-                }
-
-                // Invalidate cache so next fetch returns fresh memory
-                await chatService.InvalidateConversationCacheAsync(inbound.ConversationId);
-
-                // Broadcast MemoryUpdated event
-                await hubContext.Clients.Group($"conversation:{inbound.ConversationId}").SendAsync("MemoryUpdated", new
-                {
-                    conversationId = inbound.ConversationId,
-                    timestamp = DateTimeOffset.UtcNow
-                });
-            }
-
-            // 8. Broadcast AI reply to sale UI
-            await hubContext.Clients.Group($"conversation:{inbound.ConversationId}").SendAsync("ReceiveMessage", new
-            {
-                conversationId = inbound.ConversationId,
-                messageId = replyResult.Value!.Id,
-                content = replyResult.Value.Content,
-                senderType = "agent",
-                timestamp = replyResult.Value.SentAt
-            });
-
-            // 9. Publish outbound message (RabbitMQ + MassTransit → OutboundConsumer)
-            var pageAccessToken = metaService.DecryptToken(page.AccessTokenEnc);
-            var outboundMessage = new OutboundMessage(
-                ConversationId: inbound.ConversationId,
-                TenantId: page.TenantId,
-                PageId: pageId,
-                RecipientPsid: senderId,
-                Text: agentReply.Text,
-                PageAccessToken: pageAccessToken);
-
-            await outboundPublisher.SendAsync(outboundMessage);
-
-            logger.LogInformation("AI reply enqueued for {SenderId} on page {PageId}: {Len} chars, intent={Intent}",
-                senderId, pageId, agentReply.Text.Length, agentReply.Intent);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error processing messaging event from page {PageId}", pageId);
-        }
     }
 
     // --- HTML Rendering Helpers ---

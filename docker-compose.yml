@@ -1,3 +1,22 @@
+x-ai-environment: &ai-environment
+  Llm__Provider: "${LLM_PROVIDER:-}"
+  Llm__ApiKey: "${LLM_API_KEY:-}"
+  Llm__BaseUrl: "${LLM_BASE_URL:-}"
+  Llm__Model: "${LLM_MODEL:-}"
+  Llm__InputCostPerToken: "${LLM_INPUT_COST_PER_TOKEN:-}"
+  Llm__OutputCostPerToken: "${LLM_OUTPUT_COST_PER_TOKEN:-}"
+  Llm__CachedInputCostPerToken: "${LLM_CACHED_INPUT_COST_PER_TOKEN:-}"
+  Llm__MaxInputTokens: "${LLM_MAX_INPUT_TOKENS:-32768}"
+  Llm__MaxOutputTokens: "${LLM_MAX_OUTPUT_TOKENS:-2048}"
+  Embedding__Provider: "${EMBEDDING_PROVIDER:-}"
+  Embedding__ApiKey: "${EMBEDDING_API_KEY:-}"
+  Embedding__BaseUrl: "${EMBEDDING_BASE_URL:-}"
+  Embedding__Model: "${EMBEDDING_MODEL:-}"
+  Embedding__Dimension: "${EMBEDDING_DIMENSION:-0}"
+  Embedding__InputCostPerToken: "${EMBEDDING_INPUT_COST_PER_TOKEN:-}"
+  CostTracker__MonthlyCapUsd: "${LLM_MONTHLY_CAP_USD:-200}"
+  CostTracker__AlertThreshold: "${LLM_ALERT_THRESHOLD:-0.8}"
+
 services:
   sqlserver:
     image: mcr.microsoft.com/mssql/server:2022-latest
@@ -15,31 +34,12 @@ services:
       retries: 20
       start_period: 15s
 
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: redis-cli ping
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
   qdrant:
     image: qdrant/qdrant:latest
     ports:
       - "6333:6333"
     volumes:
       - qdrant-data:/qdrant/storage
-
-  rabbitmq:
-    image: rabbitmq:3-management
-    environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
-    ports:
-      - "5672:5672"
-      - "15672:15672"
 
   pharmachat-api:
     build:
@@ -48,30 +48,27 @@ services:
     ports:
       - "5000:5000"
     environment:
+      <<: *ai-environment
       ASPNETCORE_ENVIRONMENT: "Development"
+      Seed__AdminPassword: "${SEED_ADMIN_PASSWORD:-}"
       ConnectionStrings__SqlServer: "Server=sqlserver;Database=TEEFUCKINGZEE;User Id=sa;Password=${SA_PASSWORD:?};TrustServerCertificate=True;Encrypt=False"
-      ConnectionStrings__Redis: "redis:6379"
       Qdrant__Url: "http://qdrant:6333"
-      OpenAI__ApiKey: "${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}"
-      OpenAI__BaseUrl: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
-      OpenAI__Model: "${OPENAI_MODEL:-gpt-5.5}"
-      Embedding__ApiKey: "${EMBEDDING_API_KEY:-${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}}"
-      Embedding__BaseUrl: "${EMBEDDING_BASE_URL:-${OPENAI_BASE_URL:-}}"
-      Embedding__Model: "${EMBEDDING_MODEL:-text-embedding-3-large}"
       AgentService__Url: "http://pharmachat-agent:5001"
       AgentService__ApiKey: "${AGENT_API_KEY:-}"
-      RabbitMQ__Host: "rabbitmq"
-      RabbitMQ__User: guest
-      RabbitMQ__Pass: guest
       Meta__AppId: "${META_APP_ID:-}"
       Meta__AppSecret: "${META_APP_SECRET:-}"
       Meta__WebhookVerifyToken: "${META_WEBHOOK_VERIFY_TOKEN:-}"
       Meta__EncryptionKey: "${META_ENCRYPTION_KEY:-}"
       Jwt__SigningKey: "${JWT_SIGNING_KEY:?JWT_SIGNING_KEY is required — set it in .env}"
+      Documents__RootPath: "/app/var/kb-originals"
+      VietQr__Enabled: "${VietQr__Enabled:-false}"
+      VietQr__ApiBaseUrl: "${VietQr__ApiBaseUrl:-}"
+      VietQr__ClientId: "${VietQr__ClientId:-}"
+      VietQr__ApiKey: "${VietQr__ApiKey:-}"
+    volumes:
+      - kb-originals:/app/var/kb-originals
     depends_on:
       sqlserver:
-        condition: service_healthy
-      redis:
         condition: service_healthy
 
   pharmachat-agent:
@@ -79,18 +76,12 @@ services:
       context: .
       dockerfile: deploy/docker/Dockerfile.agent
     environment:
+      <<: *ai-environment
       Kestrel__Endpoints__Grpc__Url: "http://0.0.0.0:5001"
       Kestrel__Endpoints__Grpc__Protocols: "Http2"
       ConnectionStrings__SqlServer: "Server=sqlserver,1433;Database=TEEFUCKINGZEE;User Id=sa;Password=${SA_PASSWORD:?SA_PASSWORD is required};TrustServerCertificate=True"
-      ConnectionStrings__Redis: "redis:6379"
       Qdrant__Url: "http://qdrant:6333"
-      Llm__ApiKey: "${LLM_API_KEY:?LLM_API_KEY is required}"
-      Llm__BaseUrl: "${LLM_BASE_URL:-https://api.vilao.ai/v1}"
-      Llm__Model: "${LLM_MODEL:-occ/claude-fable-5-1}"
       Agent__ApiKey: "${AGENT_API_KEY:-}"
-      Embedding__ApiKey: "${EMBEDDING_API_KEY:-${OPENAI_API_KEY:-YOUR_OPENAI_API_KEY}}"
-      Embedding__BaseUrl: "${EMBEDDING_BASE_URL:-${OPENAI_BASE_URL:-}}"
-      Embedding__Model: "${EMBEDDING_MODEL:-text-embedding-3-large}"
     depends_on:
       sqlserver:
         condition: service_healthy
@@ -107,3 +98,4 @@ services:
 volumes:
   sqlserver-data:
   qdrant-data:
+  kb-originals:

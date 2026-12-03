@@ -5,6 +5,11 @@ using Microsoft.EntityFrameworkCore;
 using PharmaChat.Api.Persistence;
 using PharmaChat.Domain.KnowledgeBase;
 using PharmaChat.Infrastructure.Kb;
+using PharmaChat.Agents.Core.Skills;
+using PharmaChat.Agents.Core.Llm;
+using PharmaChat.Infrastructure.Configuration;
+using PharmaChat.Infrastructure.Usage;
+using PharmaChat.Domain.Agents;
 
 namespace PharmaChat.Api.Services;
 
@@ -12,11 +17,12 @@ public sealed class SelfLearningService
 {
     private readonly AppDbContext _db;
     private readonly IHttpClientFactory _httpFactory;
-    private readonly IConfiguration _config;
+    private readonly LlmOptions _llm;
     private readonly ILogger<SelfLearningService> _logger;
     private readonly IKbModuleRepository _moduleRepo;
     private readonly IRepository<KbVersion> _versionRepo;
     private readonly KbDeployService _kbDeploy;
+    private readonly IAiUsageRecorder _usage;
 
     public SelfLearningService(
         AppDbContext db,
@@ -25,15 +31,16 @@ public sealed class SelfLearningService
         ILogger<SelfLearningService> logger,
         IKbModuleRepository moduleRepo,
         IRepository<KbVersion> versionRepo,
-        KbDeployService kbDeploy)
+        KbDeployService kbDeploy, IAiUsageRecorder usage, AiRuntimeConfiguration? runtime = null)
     {
         _db = db;
         _httpFactory = httpFactory;
-        _config = config;
+        _llm = LlmOptions.FromRuntime(runtime ?? AiRuntimeOptionsResolver.Resolve(config));
         _logger = logger;
         _moduleRepo = moduleRepo;
         _versionRepo = versionRepo;
         _kbDeploy = kbDeploy;
+        _usage = usage;
     }
 
     public async Task<List<KbSuggestion>> AnalyzeAsync(Guid tenantId, CancellationToken ct = default)
@@ -74,10 +81,9 @@ public sealed class SelfLearningService
     private async Task<List<KbSuggestion>> AnalyzeWithLlmAsync(
         Guid tenantId, List<string> messages, List<string> existingQuestions, CancellationToken ct)
     {
-        var apiKey = _config["OpenAI:ApiKey"];
-        if (string.IsNullOrEmpty(apiKey))
+        if (!_llm.IsConfigured)
         {
-            _logger.LogWarning("OpenAI API key not configured, falling back to frequency analysis");
+            _logger.LogWarning("LLM configuration incomplete, falling back to frequency analysis");
             return FallbackFrequencyAnalysis(tenantId, messages, existingQuestions);
         }
 
@@ -103,29 +109,38 @@ Tra ve JSON array (toi da 10 phan tu):
 
         try
         {
+            var pricing = _llm;
+            const string system = "Ban la chuyen gia duoc pham. Chi tra ve JSON.";
+            if (LlmOptions.InputTokenBound(system, [], prompt) > pricing.MaxInputTokens)
+                return FallbackFrequencyAnalysis(tenantId, messages, existingQuestions);
             var client = _httpFactory.CreateClient("openai");
             var requestBody = new
             {
-                model = _config["OpenAI:Model"] ?? "gpt-5.5",
+                model = pricing.Model,
                 messages = new[]
                 {
-                    new { role = "system", content = "Ban la chuyen gia duoc pham. Chi tra ve JSON." },
+                    new { role = "system", content = system },
                     new { role = "user", content = prompt }
                 },
                 temperature = 0.3,
-                max_tokens = 2000
+                max_tokens = pricing.MaxOutputTokens
             };
 
-            var response = await client.PostAsJsonAsync("chat/completions", requestBody, ct);
-            var responseStr = await response.Content.ReadAsStringAsync(ct);
-
-            if (!response.IsSuccessStatusCode)
+            var start = pricing.CreateUsageStart(new AiUsageContext(tenantId, Guid.NewGuid(), "self_learning"), "api");
+            var completion = await AiUsageCall.RunAsync(_usage, start, async token =>
             {
-                _logger.LogWarning("OpenAI API error {StatusCode}: {Error}", response.StatusCode, responseStr);
-                return FallbackFrequencyAnalysis(tenantId, messages, existingQuestions);
-            }
-
-            var completion = JsonSerializer.Deserialize<OpenAICompletion>(responseStr);
+                using var response = await client.PostAsJsonAsync("chat/completions", requestBody, token);
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("Learning provider returned HTTP {StatusCode}", response.StatusCode);
+                    return ((OpenAICompletion?)null, new AiUsageCompletion("failed", "unknown", ErrorCode: "provider_error"));
+                }
+                var body = await response.Content.ReadAsStringAsync(token);
+                var result = JsonSerializer.Deserialize<OpenAICompletion>(body);
+                return (result, AiUsageCall.Price(start, result?.Usage?.PromptTokens, result?.Usage?.CompletionTokens,
+                    result?.Usage?.InputDetails?.CachedTokens, result?.Id));
+            }, ct);
+            if (completion is null) return FallbackFrequencyAnalysis(tenantId, messages, existingQuestions);
             var content = completion?.Choices?.FirstOrDefault()?.Message?.Content ?? "[]";
 
             content = content.Trim();
@@ -143,9 +158,10 @@ Tra ve JSON array (toi da 10 phan tu):
                 s.SuggestedAnswer,
                 s.Frequency)).ToList();
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
         {
-            _logger.LogError(ex, "LLM analysis failed, falling back to frequency analysis");
+            _logger.LogWarning("LLM analysis unavailable, falling back to frequency analysis");
             return FallbackFrequencyAnalysis(tenantId, messages, existingQuestions);
         }
     }
@@ -213,17 +229,8 @@ Tra ve JSON array (toi da 10 phan tu):
             await _moduleRepo.SaveChangesAsync();
         }
 
-        var versions = await _versionRepo.GetAllAsync();
-        var latestVersion = versions
-            .Where(v => v.KbModuleId == module.Id)
-            .OrderByDescending(v => v.Version)
-            .FirstOrDefault();
-        var nextVersion = (latestVersion?.Version ?? 0) + 1;
-
         var contentMd = $"## {suggestion.Question}\n\n{suggestion.SuggestedAnswer}";
-        var draft = KbVersion.Create(module.Id, nextVersion, contentMd, userId);
-        await _versionRepo.AddAsync(draft);
-        await _versionRepo.SaveChangesAsync();
+        var draft = await new KbVersionWriter(_db).CreateAsync(suggestion.TenantId, module.Id, contentMd, userId, ct);
 
         try
         {
@@ -235,7 +242,7 @@ Tra ve JSON array (toi da 10 phan tu):
         }
 
         _logger.LogInformation("Created KB draft v{Version} (module {Module}) from suggestion {SuggestionId}",
-            nextVersion, module.Code, suggestion.Id);
+            draft.Version, module.Code, suggestion.Id);
     }
 
     public async Task<bool> UpdateAsync(
@@ -272,8 +279,28 @@ Tra ve JSON array (toi da 10 phan tu):
 
     private sealed class OpenAICompletion
     {
+        [JsonPropertyName("id")]
+        public string? Id { get; set; }
+        [JsonPropertyName("usage")]
+        public OpenAIUsage? Usage { get; set; }
         [JsonPropertyName("choices")]
         public List<OpenAIChoice>? Choices { get; set; }
+    }
+
+    private sealed class OpenAIUsage
+    {
+        [JsonPropertyName("prompt_tokens")]
+        public long? PromptTokens { get; set; }
+        [JsonPropertyName("completion_tokens")]
+        public long? CompletionTokens { get; set; }
+        [JsonPropertyName("prompt_tokens_details")]
+        public OpenAIInputDetails? InputDetails { get; set; }
+    }
+
+    private sealed class OpenAIInputDetails
+    {
+        [JsonPropertyName("cached_tokens")]
+        public long? CachedTokens { get; set; }
     }
 
     private sealed class OpenAIChoice

@@ -1,75 +1,31 @@
 using Microsoft.Extensions.Logging;
+using PharmaChat.Domain.Agents;
 using PharmaChat.Infrastructure.Rag;
-
 namespace PharmaChat.Agents.Core.Chat;
 
-public sealed class QdrantContactMemoryProvider : IContactMemoryProvider
+public sealed class QdrantContactMemoryProvider(IVectorStore vectorStore,IEmbeddingProvider embedder,
+    IActiveKbVersionResolver resolver,ILogger<QdrantContactMemoryProvider> logger) : IContactMemoryProvider
 {
-    private readonly IVectorStore _vectorStore;
-    private readonly IEmbeddingProvider _embedder;
-    private readonly ILogger<QdrantContactMemoryProvider> _logger;
-
-    public QdrantContactMemoryProvider(
-        IVectorStore vectorStore,
-        IEmbeddingProvider embedder,
-        ILogger<QdrantContactMemoryProvider> logger)
+    public async Task<IReadOnlyList<string>> LoadFactsAsync(Guid tenantId,Guid contactId,string query,CancellationToken ct=default)
     {
-        _vectorStore = vectorStore;
-        _embedder = embedder;
-        _logger = logger;
-    }
-
-    public async Task<IReadOnlyList<string>> LoadFactsAsync(Guid tenantId, Guid contactId, string query, CancellationToken ct = default)
-    {
+        if(string.IsNullOrWhiteSpace(query)) return [];
         try
         {
-            var filters = new List<VectorMetadataFilter>
-            {
-                new("tenant_id", [tenantId.ToString()]),
-                new("contact_id", [contactId.ToString()])
-            };
-
-            // Embed the current user query so Qdrant returns memories ranked
-            // by cosine relevance against what was just asked.
-            // Falls back to a non-vectored tail load if embedding fails.
-            ReadOnlyMemory<float> queryVector;
-            if (!string.IsNullOrWhiteSpace(query))
-            {
-                try
-                {
-                    queryVector = await _embedder.EmbedAsync(query, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Contact memory embedding failed, falling back to recent memories");
-                    queryVector = ReadOnlyMemory<float>.Empty;
-                }
-            }
-            else
-            {
-                queryVector = ReadOnlyMemory<float>.Empty;
-            }
-
-            if (queryVector.IsEmpty)
-            {
-                // No query to rank by: fall back to recency — return empty so caller can fall back
-                // to its own SQL path or ContactFacts shortcut.  Emitting a zero vector would make
-                // Qdrant return near-arbitrary results.
-                return Array.Empty<string>();
-            }
-
-            var hits = await _vectorStore.SearchAsync(
-                "contact_memories", queryVector, topK: 5, filters, ct).ConfigureAwait(false);
-
-            return hits
-                .Where(h => h.Metadata.TryGetValue("content", out var content) && !string.IsNullOrEmpty(content))
-                .Select(h => h.Metadata["content"])
-                .ToList();
+            var snapshot=await resolver.ResolveActiveSnapshotAsync(tenantId,null,ct);
+            if(snapshot.Generation is not {} g) return [];
+            // Memory vectors require generation provenance too. Never query the legacy contact_memories collection.
+            var filters=new List<VectorMetadataFilter> {
+                new("tenant_id",[tenantId.ToString()]),new("contact_id",[contactId.ToString()]),new("generation_id",[g.GenerationId.ToString()]),new("record_type",["contact_memory"]) };
+            var vector=await embedder.EmbedAsync(new(query,new AiUsageContext(tenantId,Guid.NewGuid(),"rag_query"),g),ct);
+            await vectorStore.ValidateCollectionAsync(g.Collection,g.Dimension,ct);
+            var hits=await vectorStore.SearchAsync(g.Collection,vector.Vector,5,filters,ct);
+            return hits.Where(h=>h.Metadata.GetValueOrDefault("tenant_id")==tenantId.ToString()
+                && h.Metadata.GetValueOrDefault("contact_id")==contactId.ToString()
+                && h.Metadata.GetValueOrDefault("generation_id")==g.GenerationId.ToString()
+                && h.Metadata.GetValueOrDefault("record_type")=="contact_memory")
+                .Select(h=>h.Metadata.GetValueOrDefault("content")).Where(s=>!string.IsNullOrWhiteSpace(s)).Cast<string>().ToArray();
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to load contact memory for tenant {TenantId}, contact {ContactId}", tenantId, contactId);
-            return Array.Empty<string>();
-        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested) { throw; }
+        catch(Exception) { logger.LogWarning("Contact vector memory unavailable for tenant {TenantId}",tenantId); return []; }
     }
 }
